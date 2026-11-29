@@ -30,6 +30,8 @@ final class NativeReceiver {
     private var generation = UUID()
     private var airPlayIdentity: AirPlayCredentials?
     private let siqiKove = SiqiKoveOutput()
+    private let koveJpeg = KoveJpegOutput()
+    private var activeOutputTransport: SiqiClusterTransport = .thinkerRide
     private var discoveryService: NetService?
 
     var onSiqiKoveState: ((String) -> Void)?
@@ -48,19 +50,37 @@ final class NativeReceiver {
             self.stopOnQueue()
             self.displaySize = (configuration.width, configuration.height)
 
+            self.activeOutputTransport = configuration.siqiTransport
             if configuration.siqiKoveEnabled {
-                self.siqiKove.start(
-                    videoMode: configuration.siqiKoveVideoMode,
-                    streamWidth: configuration.siqiStreamWidth,
-                    streamHeight: configuration.siqiStreamHeight,
-                    viewportTop: configuration.viewportTopPixels,
-                    viewportHeight: configuration.viewportHeightPixels,
-                    overscanX: configuration.overscanX,
-                    onState: { [weak self] in self?.onSiqiKoveState?($0) },
-                    onSnapshot: { [weak self] in self?.onSiqiSnapshot?($0) },
-                    onLog: { [weak self] in self?.log($0) },
-                    requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "思骑仪表关键帧同步") }
-                )
+                if configuration.siqiTransport == .thinkerRide {
+                    self.siqiKove.start(
+                        videoMode: configuration.siqiKoveVideoMode,
+                        streamWidth: configuration.siqiStreamWidth,
+                        streamHeight: configuration.siqiStreamHeight,
+                        viewportTop: configuration.viewportTopPixels,
+                        viewportHeight: configuration.viewportHeightPixels,
+                        overscanX: configuration.overscanX,
+                        thinkerBLEEnabled: configuration.thinkerBLEEnabled,
+                        thinkerBLEByteCat: configuration.thinkerBLEByteCat,
+                        onState: { [weak self] in self?.onSiqiKoveState?($0) },
+                        onSnapshot: { [weak self] in self?.onSiqiSnapshot?($0) },
+                        onLog: { [weak self] in self?.log($0) },
+                        requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "思骑仪表关键帧同步") }
+                    )
+                } else {
+                    self.koveJpeg.start(
+                        transport: configuration.siqiTransport,
+                        targetIP: configuration.koveTargetIP,
+                        eryaVideoPort: configuration.eryaVideoPort,
+                        eryaControlPort: configuration.eryaControlPort,
+                        streamWidth: configuration.siqiStreamWidth,
+                        streamHeight: configuration.siqiStreamHeight,
+                        onState: { [weak self] in self?.onSiqiKoveState?($0) },
+                        onSnapshot: { [weak self] in self?.onSiqiSnapshot?($0) },
+                        onLog: { [weak self] in self?.log($0) },
+                        requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "直连仪表关键帧同步") }
+                    )
+                }
             }
 
             do { self.airPlayIdentity = advertise ? try AirPlayCredentials() : nil }
@@ -91,7 +111,11 @@ final class NativeReceiver {
     func forceSiqiKeyframe() {
         queue.async { [weak self] in
             guard let self else { return }
-            self.siqiKove.forceKeyframe()
+            if self.activeOutputTransport == .thinkerRide {
+                self.siqiKove.forceKeyframe()
+            } else {
+                self.koveJpeg.forceKeyframe()
+            }
             self.requestKeyFrameOnQueue(reason: "手动刷新仪表画面")
         }
     }
@@ -264,6 +288,7 @@ final class NativeReceiver {
         DispatchQueue.main.async { [weak self] in self?.discoveryService?.stop(); self?.discoveryService = nil }
         generation = UUID(); listener?.cancel(); listener = nil
         siqiKove.stop()
+        koveJpeg.stop()
         localSkipping = false; keyframeWantedSince = nil; keyframeLastSent = nil; keyframeAttempts = 0
         touchSlots.reset()
         for connection in connections.values { connection.cancel() }
@@ -341,7 +366,11 @@ final class NativeReceiver {
                     let keyframe = Self.containsRandomAccess(data, codec: codec)
                     if keyframe { self.keyframeArrived() }
                     if configuration.siqiKoveEnabled {
-                        self.siqiKove.append(data, codec: codec, keyframe: keyframe)
+                        if configuration.siqiTransport == .thinkerRide {
+                            self.siqiKove.append(data, codec: codec, keyframe: keyframe)
+                        } else {
+                            self.koveJpeg.append(data, codec: codec, keyframe: keyframe)
+                        }
                     }
                     guard self.localVideoEnabled else { return }
                     if self.localSkipping {

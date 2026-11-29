@@ -44,12 +44,21 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     private var sessionHasVehicleButton = false
     private var lines: [String] = []
 
-    // Persisted settings (Kove 450RR calibrated preset + custom resolution tuner)
+    // Persisted settings (Kove 450RR / Rally / 800X / 625X / Erya + custom resolution tuner)
     var selectedBikePreset: SiqiBikePreset = .kove450RR {
         didSet { UserDefaults.standard.set(selectedBikePreset.rawValue, forKey: "siqiBikePreset") }
     }
     var customDisplayProfile: SiqiCustomDisplayProfile = SiqiCustomDisplayProfile.loadSaved() {
         didSet { customDisplayProfile.save() }
+    }
+    var koveTargetIP: String = "192.168.4.1" {
+        didSet { UserDefaults.standard.set(koveTargetIP, forKey: "koveTargetIP") }
+    }
+    var eryaVideoPort: UInt16 = 11111 {
+        didSet { UserDefaults.standard.set(Int(eryaVideoPort), forKey: "eryaVideoPort") }
+    }
+    var eryaControlPort: UInt16 = 11113 {
+        didSet { UserDefaults.standard.set(Int(eryaControlPort), forKey: "eryaControlPort") }
     }
     var selectedIconPreset: SiqiIconSizePreset = .large {
         didSet { UserDefaults.standard.set(selectedIconPreset.rawValue, forKey: "siqiIconSizePresetV2") }
@@ -196,6 +205,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         becomeFirstResponder()
+        maybeShowFirstLaunchGuideOnLaunch()
         scheduleAutoStartCheck(trigger: "进入页面")
     }
 
@@ -241,6 +251,13 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         isKeepAliveEnabled = d.object(forKey: "backgroundKeepAlive") as? Bool ?? true
         isAutoStartOnWiFiEnabled = d.object(forKey: "siqiAutoStartOnWiFi") as? Bool ?? true
         isAutoStopOnWiFiLeaveEnabled = d.object(forKey: "siqiAutoStopOnWiFiLeave") as? Bool ?? true
+        if let savedIP = d.string(forKey: "koveTargetIP"), !savedIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            koveTargetIP = savedIP
+        }
+        let vp = d.integer(forKey: "eryaVideoPort")
+        if (1...65535).contains(vp) { eryaVideoPort = UInt16(vp) }
+        let cp = d.integer(forKey: "eryaControlPort")
+        if (1...65535).contains(cp) { eryaControlPort = UInt16(cp) }
         SiqiWiFiPresetStore.shared.reload()
     }
 
@@ -991,6 +1008,12 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             deviceID: ReceiverConfiguration.persistentDeviceID(),
             siqiKoveEnabled: true,
             siqiKoveVideoMode: selectedVideoMode,
+            siqiTransport: selectedBikePreset.transport,
+            thinkerBLEEnabled: selectedBikePreset.usesThinkerBLE,
+            thinkerBLEByteCat: selectedBikePreset.byteCatBLE,
+            koveTargetIP: koveTargetIP,
+            eryaVideoPort: eryaVideoPort,
+            eryaControlPort: eryaControlPort,
             siqiStreamWidth: plan.streamWidth,
             siqiStreamHeight: plan.streamHeight,
             disableSafeAreaSquareCorners: plan.disableSafeAreaSquareCorners,
@@ -1254,6 +1277,55 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         )
         alert.addAction(UIAlertAction(title: "知道了", style: .default))
         present(alert, animated: true)
+    }
+
+    private var hasCheckedFirstLaunchGuide = false
+
+    private func maybeShowFirstLaunchGuideOnLaunch() {
+        guard !hasCheckedFirstLaunchGuide else { return }
+        hasCheckedFirstLaunchGuide = true
+        guard !UserDefaults.standard.bool(forKey: "motouFirstLaunchGuideShownV1") else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, self.presentedViewController == nil else { return }
+            self.showFirstLaunchGuide(from: self, firstLaunch: true)
+        }
+    }
+
+    func showFirstLaunchGuide(from presenter: UIViewController, firstLaunch: Bool) {
+        let msg =
+            "【重要避坑 · 必看】\n" +
+            "⚠️ 每次使用「摩投」投屏前，务必在手机后台上滑彻底关闭「思骑出行」与「凯越官方 App」！\n" +
+            "原因：官方 App 在后台运行会抢占仪表 17818/15457/15456/8200/11111 端口和蓝牙通信，导致无法连接、黑屏或断连。\n\n" +
+            "一、选择对应凯越车型：\n" +
+            "• 凯越 450RR（默认预设，已精调无黑边）\n" +
+            "• 凯越 450 Rally（需开启蓝牙并在仪表长按上键确认）\n" +
+            "• 凯越 800X（600×1024 竖屏思骑，需蓝牙握手）\n" +
+            "• 凯越 625X（Yunmo Wi-Fi，默认网关 192.168.4.1）\n" +
+            "• 凯越官方仪表 Erya（11111/11113 直连）\n\n" +
+            "二、连接使用步骤：\n" +
+            "1. 车辆通电并在仪表打开投屏页。\n" +
+            "2. 到系统「设置 › 无线局域网」连接仪表热点（默认密码 12345678；可在本页下方保存预设）。\n" +
+            "3. 返回「摩投」点「启动无线 CarPlay」，声音与 Siri 默认直连头盔蓝牙耳机。\n\n" +
+            "三、提示：如需连表期间保持 5G 上网或快捷指令自动拉起，可在「设置」查看「5G 联网与息屏投屏教程」。"
+
+        let alert = UIAlertController(title: "摩投 · 首次使用必看说明", message: msg, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(
+            title: firstLaunch ? "我已了解（不再自动弹出）" : "知道了",
+            style: .default
+        ) { _ in
+            UserDefaults.standard.set(true, forKey: "motouFirstLaunchGuideShownV1")
+        })
+        if firstLaunch {
+            alert.addAction(UIAlertAction(title: "去选车型 / 设置", style: .default) { [weak self] _ in
+                UserDefaults.standard.set(true, forKey: "motouFirstLaunchGuideShownV1")
+                self?.openSettings()
+            })
+        } else {
+            alert.addAction(UIAlertAction(title: "查看 5G / 息屏教程", style: .default) { [weak self] _ in
+                self?.showGuideSheet(from: presenter)
+            })
+        }
+        presenter.present(alert, animated: true)
     }
 
     func showGuideSheet(from presenter: UIViewController) {

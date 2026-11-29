@@ -1,0 +1,93 @@
+package com.carplay.siqirelay.kove;
+
+import org.json.JSONObject;
+import org.junit.Test;
+
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.List;
+
+import static org.junit.Assert.*;
+
+public class KoveProtocolsTest {
+
+    @Test
+    public void yunmoFrameRoundTripAndSlipRecovery() throws Exception {
+        byte[] frame = KoveYunmoProtocol.simple(0x32, new byte[]{0, 0, 0, 0, 2, (byte) 0x80, 1, (byte) 0xE0});
+        byte[] noisy = new byte[frame.length + 3];
+        noisy[0] = 0x11;
+        noisy[1] = (byte) 0xFE;
+        noisy[2] = (byte) 0xFE;
+        System.arraycopy(frame, 0, noisy, 3, frame.length);
+
+        KoveYunmoProtocol.Frame decoded = KoveYunmoProtocol.readFrame(new ByteArrayInputStream(noisy));
+        assertEquals(0x32, decoded.command);
+        int[] dims = KoveYunmoProtocol.parseDimensions(decoded.payload);
+        assertNotNull(dims);
+        assertArrayEquals(new int[]{640, 480}, dims);
+
+        Long ack = KoveYunmoProtocol.parseAck(new byte[]{0, 0x05, 0, 0, 0});
+        assertEquals(Long.valueOf(5L), ack);
+
+        byte[] jpg = KoveYunmoProtocol.jpeg(new byte[]{(byte) 0xFF, (byte) 0xD8, 1, 2, (byte) 0xFF, (byte) 0xD9}, 3L);
+        assertEquals(40 + 32, jpg.length);
+        assertEquals(0x1D, jpg[4] & 0xFF);
+        assertEquals(6, jpg[8] & 0xFF);
+        assertEquals(3, jpg[16] & 0xFF);
+    }
+
+    @Test
+    public void eryaStartJpegOkAndControlRoundTrip() throws Exception {
+        byte[] start = KoveEryaProtocol.start(640, 480);
+        assertEquals(16, start.length);
+        assertEquals(4, start[3] & 0xFF);
+        // short=480 (0x01E0) little endian -> E0 01, long=640 (0x0280) -> 80 02
+        assertEquals(0xE0, start[12] & 0xFF);
+        assertEquals(0x01, start[13] & 0xFF);
+        assertEquals(0x80, start[14] & 0xFF);
+        assertEquals(0x02, start[15] & 0xFF);
+
+        // Simulated "OK" reply: width=1024 (0x0400), height=463 -> 464 even, encoding=420 (0x01A4)
+        byte[] ok = new byte[]{
+                'O', 'K',
+                0, 0, 0, 0,
+                0x00, 0x04,
+                (byte) 0xCF, 0x01,
+                0,
+                (byte) 0xA4, 0x01
+        };
+        KoveEryaProtocol.Reply reply = KoveEryaProtocol.readReply(new ByteArrayInputStream(ok));
+        assertNotNull(reply.parameters);
+        assertEquals(1024, reply.parameters.width);
+        assertEquals(464, reply.parameters.height);
+        assertEquals(420, reply.parameters.encoding);
+
+        byte[] jsonBytes = "{\"fun\":\"closeHeart\",\"type\":1}".getBytes(StandardCharsets.UTF_8);
+        byte[] ctrl = new byte[10 + jsonBytes.length];
+        ctrl[0] = 'E';
+        ctrl[1] = 'Y';
+        ctrl[5] = (byte) jsonBytes.length;
+        System.arraycopy(jsonBytes, 0, ctrl, 10, jsonBytes.length);
+        String parsedJson = KoveEryaProtocol.readControlJson(new ByteArrayInputStream(ctrl));
+        assertTrue(parsedJson.contains("closeHeart"));
+    }
+
+    @Test
+    public void byteCatAndJsonAssemblerRoundTrip() {
+        int[] seq = new int[]{0};
+        String sample = "{\"msg_id\":27,\"func\":\"PAIR\",\"act\":\"get_pairinfo\"}";
+        List<byte[]> chunks = KoveYunmoProtocol.byteCat(sample, seq);
+        assertEquals(1, chunks.size());
+        assertEquals(104, chunks.get(0).length);
+        assertEquals(0xFE, chunks.get(0)[0] & 0xFF);
+        assertEquals(1, seq[0]);
+
+        KoveYunmoProtocol.JsonStreamAssembler asm = new KoveYunmoProtocol.JsonStreamAssembler();
+        byte[] raw = "{\"act\":\"send_pairresult\",\"result\":1}{\"msg_id\":13}".getBytes(StandardCharsets.UTF_8);
+        List<String> firstHalf = asm.append(Arrays.copyOfRange(raw, 0, 20));
+        assertTrue(firstHalf.isEmpty());
+        List<String> secondHalf = asm.append(Arrays.copyOfRange(raw, 20, raw.length));
+        assertEquals(2, secondHalf.size());
+    }
+}

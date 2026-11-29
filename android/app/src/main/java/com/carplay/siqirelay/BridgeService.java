@@ -31,6 +31,7 @@ import com.carplay.siqirelay.carplay.VirtualDisplayStreamer;
 import com.carplay.siqirelay.input.HandlebarKeyBridge;
 import com.carplay.siqirelay.kove.KoveBleScanner;
 import com.carplay.siqirelay.kove.KoveClusterServer;
+import com.carplay.siqirelay.kove.KoveJpegClusterClient;
 import com.shilapi.xcertplay.SiQiRelayBridge;
 
 /**
@@ -58,6 +59,7 @@ public class BridgeService extends Service {
     }
 
     private KoveClusterServer clusterServer;
+    private KoveJpegClusterClient jpegClusterClient;
     private KoveBleScanner bleScanner;
     private CarPlayDongleManager dongleManager;
     private CarLifeLocalReceiver carLifeReceiver;
@@ -78,6 +80,10 @@ public class BridgeService extends Service {
         return clusterServer;
     }
 
+    public KoveJpegClusterClient getJpegClusterClient() {
+        return jpegClusterClient;
+    }
+
     public CarPlayDongleManager getDongleManager() {
         return dongleManager;
     }
@@ -92,7 +98,9 @@ public class BridgeService extends Service {
             if (SiQiRelayBridge.hasSession()) {
                 SiQiRelayBridge.stopCarPlaySession(this, null);
             }
-            if (clusterServer != null && clusterServer.isAnyClusterActive() && carLifeReceiver != null) {
+            boolean clusterActive = (clusterServer != null && clusterServer.isAnyClusterActive())
+                    || (jpegClusterClient != null && jpegClusterClient.isConnected());
+            if (clusterActive && carLifeReceiver != null) {
                 carLifeReceiver.start();
             }
         } else {
@@ -149,8 +157,23 @@ public class BridgeService extends Service {
     }
 
     public void notifyBorderPresetUpdated() {
+        refreshActiveTransport();
         if (virtualDisplayStreamer != null) {
             virtualDisplayStreamer.updateBorderLayout();
+        }
+    }
+
+    public synchronized void refreshActiveTransport() {
+        DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(this);
+        if (clusterServer != null) {
+            clusterServer.setVideoOutputSize(preset.streamWidth, preset.streamHeight);
+        }
+        if (jpegClusterClient != null) {
+            if (preset.transport == DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE) {
+                jpegClusterClient.stop();
+            } else {
+                jpegClusterClient.start(preset);
+            }
         }
     }
 
@@ -299,10 +322,36 @@ public class BridgeService extends Service {
         // 6. Start VirtualDisplay Offscreen AVC Pipeline (always enabled by default)
         try {
             SiQiRelayBridge.setVirtualScreenEnabled(this, true);
+            jpegClusterClient = new KoveJpegClusterClient(this);
+            jpegClusterClient.addListener(new KoveJpegClusterClient.Listener() {
+                @Override
+                public void onJpegClusterConnected(int width, int height, int fps, String label) {
+                    if (bleScanner != null) bleScanner.pauseScan();
+                    if (DiPlayConfigOptimizer.getProjectionSourceMode(BridgeService.this) == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
+                        if (carLifeReceiver != null && !carLifeReceiver.isRunning()) {
+                            carLifeReceiver.start();
+                        }
+                    } else {
+                        autoConnect.onClusterConnected(DiPlayConfigOptimizer.getKoveTargetIp(BridgeService.this));
+                    }
+                }
+
+                @Override
+                public void onJpegClusterDisconnected(String reason) {
+                    if (clusterServer == null || !clusterServer.isAnyClusterActive()) {
+                        autoConnect.onClusterDisconnected();
+                    }
+                }
+
+                @Override
+                public void onJpegStatusChanged(String status) {}
+            });
             virtualDisplayStreamer = new VirtualDisplayStreamer(this, clusterServer);
             virtualDisplayStreamer.setCarLifeReceiver(carLifeReceiver);
+            virtualDisplayStreamer.setJpegClusterClient(jpegClusterClient);
             screenStreamer = new ScreenStreamer(this, clusterServer);
             virtualDisplayStreamer.start();
+            refreshActiveTransport();
             updateNotification("摩投 服务运行中");
         } catch (Exception e) {
             Log.w(TAG, "Video streamer init notice: " + e.getMessage());
@@ -411,6 +460,7 @@ public class BridgeService extends Service {
         if (screenStreamer != null) screenStreamer.stop();
         if (dongleManager != null) dongleManager.stop();
         if (bleScanner != null) bleScanner.stop();
+        if (jpegClusterClient != null) jpegClusterClient.stop();
         if (clusterServer != null) clusterServer.stop();
     }
 }

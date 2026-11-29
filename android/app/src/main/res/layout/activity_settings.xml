@@ -318,6 +318,15 @@
             </LinearLayout>
 
             <Button
+                android:id="@+id/btn_kove_network_config"
+                android:layout_width="match_parent"
+                android:layout_height="42dp"
+                android:layout_marginTop="10dp"
+                android:visibility="gone"
+                android:text="配置仪表 IP 与端口（625X / Erya）"
+                android:textSize="13sp" />
+
+            <Button
                 android:id="@+id/btn_resolution_tuner"
                 android:layout_width="match_parent"
                 android:layout_height="42dp"
@@ -435,6 +444,14 @@
                 android:text="有线 USB 盒子: 未接入"
                 android:textColor="@color/diplay_text_secondary"
                 android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/btn_first_launch_guide"
+                android:layout_width="match_parent"
+                android:layout_height="42dp"
+                android:layout_marginTop="10dp"
+                android:text="查看首次使用说明（新手必看）"
+                android:textSize="13sp" />
 
             <Button
                 android:id="@+id/btn_diplay_advanced"

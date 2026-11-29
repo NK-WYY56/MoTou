@@ -2,15 +2,21 @@ package com.carplay.siqirelay.carplay;
 
 import android.app.Presentation;
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Matrix;
+import android.graphics.PixelFormat;
 import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
+import android.media.Image;
+import android.media.ImageReader;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Display;
 import android.view.Gravity;
@@ -26,8 +32,11 @@ import android.widget.TextView;
 
 import com.carplay.siqirelay.carlife.CarLifeLocalReceiver;
 import com.carplay.siqirelay.kove.KoveClusterServer;
+import com.carplay.siqirelay.kove.KoveJpegClusterClient;
 import com.shilapi.xcertplay.SiQiRelayBridge;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
@@ -47,21 +56,69 @@ public class VirtualDisplayStreamer implements KoveClusterServer.VideoControlCal
     private final CarPlayVirtualPipeline virtualPipeline;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile CarLifeLocalReceiver carLifeReceiver;
+    private volatile KoveJpegClusterClient jpegClusterClient;
 
     private volatile boolean isEnabled = false;
     private volatile int sessionGen = 0;
     private long lastKeyframeRequestMs = 0L;
     private int activeStreamWidth = CarPlayVirtualPipeline.WIDTH;
     private int activeStreamHeight = CarPlayVirtualPipeline.HEIGHT;
+    private boolean activeJpegMode = false;
 
     private VirtualDisplay virtualDisplay;
     private VirtualCarPlayPresentation presentation;
+    private ImageReader jpegImageReader;
+    private HandlerThread jpegEncoderThread;
+    private Handler jpegEncoderHandler;
+    private Bitmap jpegReusableBitmap;
+    private volatile long lastJpegEncodedMs = 0L;
 
     public VirtualDisplayStreamer(Context context, KoveClusterServer clusterServer) {
         this.context = context.getApplicationContext();
         this.clusterServer = clusterServer;
         this.virtualPipeline = new CarPlayVirtualPipeline(clusterServer);
     }
+
+    public void setJpegClusterClient(KoveJpegClusterClient client) {
+        if (this.jpegClusterClient != null) {
+            this.jpegClusterClient.removeListener(jpegClientListener);
+        }
+        this.jpegClusterClient = client;
+        if (client != null) {
+            client.addListener(jpegClientListener);
+            if (isEnabled && client.isConnected()) {
+                final int gen = ++sessionGen;
+                mainHandler.post(() -> startVirtualScreenOnMain(gen));
+            }
+        }
+    }
+
+    private final KoveJpegClusterClient.Listener jpegClientListener = new KoveJpegClusterClient.Listener() {
+        @Override
+        public void onJpegClusterConnected(int width, int height, int fps, String label) {
+            DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(context);
+            if (preset.transport == DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE || !isEnabled) {
+                return;
+            }
+            final int gen = ++sessionGen;
+            Log.i(TAG, "JPEG cluster connected (" + label + " " + width + "x" + height + "@" + fps + ") -> starting VirtualDisplay JPEG pipeline gen=" + gen);
+            mainHandler.post(() -> startVirtualScreenOnMain(gen));
+        }
+
+        @Override
+        public void onJpegClusterDisconnected(String reason) {
+            DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(context);
+            if (preset.transport == DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE) {
+                return;
+            }
+            final int gen = ++sessionGen;
+            Log.i(TAG, "JPEG cluster disconnected (" + reason + ") -> tearing down VirtualDisplay gen=" + gen);
+            mainHandler.post(() -> teardownIfCurrentGen(gen));
+        }
+
+        @Override
+        public void onJpegStatusChanged(String status) {}
+    };
 
     public void setCarLifeReceiver(CarLifeLocalReceiver receiver) {
         if (this.carLifeReceiver != null) {
@@ -141,7 +198,7 @@ public class VirtualDisplayStreamer implements KoveClusterServer.VideoControlCal
     }
 
     public boolean isVirtualScreenStreaming() {
-        return isEnabled && virtualDisplay != null && virtualPipeline.isRunning();
+        return isEnabled && virtualDisplay != null && (virtualPipeline.isRunning() || activeJpegMode);
     }
 
     public void updateBorderLayout() {
@@ -150,10 +207,14 @@ public class VirtualDisplayStreamer implements KoveClusterServer.VideoControlCal
             if (clusterServer != null) {
                 clusterServer.setVideoOutputSize(preset.streamWidth, preset.streamHeight);
             }
-            if (virtualDisplay != null && (preset.streamWidth != activeStreamWidth || preset.streamHeight != activeStreamHeight)) {
+            boolean wantJpeg = preset.transport != DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE;
+            if (virtualDisplay != null && (preset.streamWidth != activeStreamWidth
+                    || preset.streamHeight != activeStreamHeight
+                    || wantJpeg != activeJpegMode)) {
                 final int gen = ++sessionGen;
-                Log.i(TAG, "Stream resolution changed (" + activeStreamWidth + "x" + activeStreamHeight
-                        + " -> " + preset.streamWidth + "x" + preset.streamHeight + "), restarting VirtualDisplay");
+                Log.i(TAG, "Stream config changed (" + activeStreamWidth + "x" + activeStreamHeight
+                        + " jpeg=" + activeJpegMode + " -> " + preset.streamWidth + "x" + preset.streamHeight
+                        + " jpeg=" + wantJpeg + "), restarting VirtualDisplay");
                 startVirtualScreenOnMain(gen);
                 return;
             }
@@ -215,12 +276,26 @@ public class VirtualDisplayStreamer implements KoveClusterServer.VideoControlCal
 
         try {
             DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(context);
-            activeStreamWidth = preset.streamWidth;
-            activeStreamHeight = preset.streamHeight;
+            boolean useJpeg = preset.transport != DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE
+                    && jpegClusterClient != null;
+            activeJpegMode = useJpeg;
+            if (useJpeg && jpegClusterClient.getNegotiatedWidth() > 0 && jpegClusterClient.getNegotiatedHeight() > 0) {
+                activeStreamWidth = jpegClusterClient.getNegotiatedWidth();
+                activeStreamHeight = jpegClusterClient.getNegotiatedHeight();
+            } else {
+                activeStreamWidth = preset.streamWidth;
+                activeStreamHeight = preset.streamHeight;
+            }
             if (clusterServer != null) {
                 clusterServer.setVideoOutputSize(activeStreamWidth, activeStreamHeight);
             }
-            android.view.Surface encoderSurface = virtualPipeline.start(activeStreamWidth, activeStreamHeight);
+            android.view.Surface encoderSurface;
+            if (useJpeg) {
+                encoderSurface = startJpegCaptureSurface(activeStreamWidth, activeStreamHeight,
+                        jpegClusterClient.getTargetFps() > 0 ? jpegClusterClient.getTargetFps() : 10);
+            } else {
+                encoderSurface = virtualPipeline.start(activeStreamWidth, activeStreamHeight);
+            }
             DisplayManager dm = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
             if (dm == null) {
                 Log.e(TAG, "DisplayManager unavailable!");
@@ -241,10 +316,89 @@ public class VirtualDisplayStreamer implements KoveClusterServer.VideoControlCal
             presentation = new VirtualCarPlayPresentation(displayCtx, vd);
             presentation.show();
             Log.i(TAG, "VirtualDisplay + Presentation active displayId=" + vd.getDisplayId() + " (" +
-                    activeStreamWidth + "x" + activeStreamHeight + ")");
+                    activeStreamWidth + "x" + activeStreamHeight + ", jpeg=" + useJpeg + ")");
         } catch (Throwable t) {
             Log.e(TAG, "Failed to start VirtualDisplay pipeline: " + t.getMessage(), t);
             teardownVirtualScreenOnMain();
+        }
+    }
+
+    private android.view.Surface startJpegCaptureSurface(int width, int height, int fps) {
+        stopJpegCaptureSurface();
+        jpegEncoderThread = new HandlerThread("KoveJpegEncoder");
+        jpegEncoderThread.start();
+        jpegEncoderHandler = new Handler(jpegEncoderThread.getLooper());
+        jpegImageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2);
+        final long minIntervalMs = Math.max(33L, 1000L / Math.max(1, fps));
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream(65536);
+
+        jpegImageReader.setOnImageAvailableListener(reader -> {
+            Image image = null;
+            try {
+                image = reader.acquireLatestImage();
+                if (image == null) return;
+                KoveJpegClusterClient client = jpegClusterClient;
+                if (client == null || !client.isConnected() || !client.canSendNextFrame()) {
+                    return;
+                }
+                long now = SystemClock.elapsedRealtime();
+                if (now - lastJpegEncodedMs < minIntervalMs) {
+                    return;
+                }
+                lastJpegEncodedMs = now;
+
+                Image.Plane[] planes = image.getPlanes();
+                if (planes == null || planes.length == 0) return;
+                Image.Plane plane = planes[0];
+                ByteBuffer buffer = plane.getBuffer();
+                int pixelStride = plane.getPixelStride();
+                int rowStride = plane.getRowStride();
+                int rowPadding = Math.max(0, rowStride - pixelStride * width);
+                int bmpW = width + rowPadding / Math.max(1, pixelStride);
+
+                Bitmap rawBmp = jpegReusableBitmap;
+                if (rawBmp == null || rawBmp.getWidth() != bmpW || rawBmp.getHeight() != height) {
+                    if (rawBmp != null) rawBmp.recycle();
+                    rawBmp = Bitmap.createBitmap(bmpW, height, Bitmap.Config.ARGB_8888);
+                    jpegReusableBitmap = rawBmp;
+                }
+                buffer.rewind();
+                rawBmp.copyPixelsFromBuffer(buffer);
+
+                Bitmap cropped = (bmpW != width)
+                        ? Bitmap.createBitmap(rawBmp, 0, 0, width, height)
+                        : rawBmp;
+                baos.reset();
+                cropped.compress(Bitmap.CompressFormat.JPEG, 78, baos);
+                if (cropped != rawBmp) {
+                    cropped.recycle();
+                }
+                client.sendJpegFrame(baos.toByteArray());
+            } catch (Throwable t) {
+                Log.w(TAG, "JPEG frame encode error: " + t.getMessage());
+            } finally {
+                if (image != null) {
+                    try { image.close(); } catch (Exception ignored) {}
+                }
+            }
+        }, jpegEncoderHandler);
+        return jpegImageReader.getSurface();
+    }
+
+    private void stopJpegCaptureSurface() {
+        if (jpegImageReader != null) {
+            try { jpegImageReader.setOnImageAvailableListener(null, null); } catch (Exception ignored) {}
+            try { jpegImageReader.close(); } catch (Exception ignored) {}
+            jpegImageReader = null;
+        }
+        if (jpegEncoderThread != null) {
+            try { jpegEncoderThread.quitSafely(); } catch (Exception ignored) {}
+            jpegEncoderThread = null;
+            jpegEncoderHandler = null;
+        }
+        if (jpegReusableBitmap != null) {
+            try { jpegReusableBitmap.recycle(); } catch (Exception ignored) {}
+            jpegReusableBitmap = null;
         }
     }
 
@@ -263,6 +417,8 @@ public class VirtualDisplayStreamer implements KoveClusterServer.VideoControlCal
             try { virtualDisplay.release(); } catch (Exception ignored) {}
             virtualDisplay = null;
         }
+        activeJpegMode = false;
+        stopJpegCaptureSurface();
         virtualPipeline.stop();
     }
 
@@ -288,7 +444,7 @@ public class VirtualDisplayStreamer implements KoveClusterServer.VideoControlCal
             public void run() {
                 if (!isShowing() || videoActive) return;
                 if (tvClock != null) {
-                    String prefix = isCarLifeMode() ? "等待本机 CarLife+ 接入 · " : "等待 iPhone 连接 · ";
+                    String prefix = isCarLifeMode() ? "等待本机车联（CarLife 通道） · " : "等待 iPhone 连接 · ";
                     tvClock.setText(prefix + sdf.format(new Date()));
                 }
                 if (tvStage != null) {
@@ -461,8 +617,8 @@ public class VirtualDisplayStreamer implements KoveClusterServer.VideoControlCal
         private String formatStageLine() {
             if (isCarLifeMode()) {
                 return carLifeReceiver != null
-                        ? carLifeReceiver.getStatusText() + "\n请打开百度 CarLife+（纯安卓本机投屏）"
-                        : "本机 CarLife 模式待启动";
+                        ? carLifeReceiver.getStatusText() + "\n请打开系统自带车联（CarLife 通道）"
+                        : "本机 CarLife 通道待启动";
             }
             String stage = SiQiRelayBridge.getSessionStage();
             String hint = SiQiRelayBridge.getLastDiagnosticHint();

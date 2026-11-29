@@ -1,10 +1,12 @@
-# 摩投（iOS 端）
+# 摩投（iOS 端）v1.2.0
 
-在 iPhone 本机直接运行无线 CarPlay 并通过 Wi-Fi 投屏至思骑出行摩托车仪表（当前内置凯越 450RR 预设并支持自定义分辨率调参导出），无需额外硬件中继盒子，支持息屏后台持续投屏、多仪表 Wi-Fi 预设保存、名称空格自动检测及 `motou://start` 快捷指令拉起与离开 3 分钟自动停止；同时已预留蓝牙手把按键控制器协议支持（专用控制器硬件**开发 ing**）。
+在 iPhone 本机直接运行无线 CarPlay 并通过 Wi-Fi 投屏至凯越 / 思骑出行摩托车仪表（已支持 **凯越 450RR、450 Rally、800X、625X、官方仪表 Erya** 及自定义分辨率调参导出），无需额外硬件中继盒子，支持首次使用必看引导、息屏后台持续投屏、多仪表 Wi-Fi 预设保存、名称空格自动检测及 `motou://start` 快捷指令拉起与离开 3 分钟自动停止；同时已预留蓝牙手把按键控制器协议支持（专用控制器硬件**开发 ing**）。
 
 - **项目主页**：https://github.com/NK-WYY56/MoTou
 - **安装包下载（Releases）**：https://github.com/NK-WYY56/MoTou/releases
 - **作者抖音**：https://v.douyin.com/1BVqQqBYtuc/
+
+> **⚠️ 重要避坑**：使用前请在 iPhone 后台**上滑彻底关闭「思骑出行」与「凯越官方 App」**，避免端口与蓝牙被官方 App 占用导致无法连接或黑屏。
 
 ---
 
@@ -59,4 +61,4 @@ xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit -configuration Release
 
 ## 开源致谢
 
-本 iOS 端基于开源项目 [CarWithin](https://github.com/xmz28/CarWithin) 进行深度定制与思骑仪表协议适配，并遵循 GNU GPL-3.0 / AGPL-3.0 协议。完整第三方许可说明见本目录 `LICENSE` 与 `THIRD_PARTY_NOTICES.txt`。
+本 iOS 端基于开源项目 [CarWithin](https://github.com/xmz28/CarWithin) 与 [MOTO-HUB](https://github.com/nicola1573/MOTO-HUB) 的协议适配成果进行深度定制，并遵循 GNU GPL-3.0 / AGPL-3.0 协议。完整第三方许可说明见本目录 `LICENSE` 与 `THIRD_PARTY_NOTICES.txt`。

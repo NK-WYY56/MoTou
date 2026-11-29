@@ -84,8 +84,16 @@ private func testPacketLayouts() {
     expect(String(data: naviStart.subdata(in: 6..<(naviStart.count - 1)), encoding: .utf8)?.contains("inside_naviinfo") == true,
            "naviStartPacket missing inside_naviinfo")
 
-    // Verify Kove 450RR synced Android 16:7 resolution, square-corner viewport (y=78, h=484), and custom profile
-    expect(SiqiBikePreset.allCases == [.kove450RR, .custom], "expected kove450RR and custom presets")
+    // Verify Kove 450RR synced Android 16:7 resolution, square-corner viewport (y=78, h=484), new Kove models, and custom profile
+    expect(SiqiBikePreset.allCases == [.kove450RR, .kove450Rally, .kove800X, .kove625X, .koveErya, .custom],
+           "expected all 6 Kove + custom presets")
+    expect(SiqiBikePreset.kove450Rally.usesThinkerBLE && SiqiBikePreset.kove450Rally.byteCatBLE,
+           "450 Rally must enable ThinkerBLE with byteCat")
+    expect(SiqiBikePreset.kove800X.usesThinkerBLE && !SiqiBikePreset.kove800X.byteCatBLE
+           && SiqiBikePreset.kove800X.streamWidth == 600 && SiqiBikePreset.kove800X.streamHeight == 1024,
+           "800X vertical preset mismatch")
+    expect(SiqiBikePreset.kove625X.transport == .yunmo && SiqiBikePreset.koveErya.transport == .erya,
+           "625X/Erya transport mismatch")
     expect(SiqiBikePreset.kove450RR.baseWidth == 2560 && SiqiBikePreset.kove450RR.baseHeight == 1120,
            "kove450RR base canvas must be 2560x1120 (16:7)")
     expect(SiqiBikePreset.kove450RR.viewportRect(for: .transcode) == (78, 484),
@@ -128,6 +136,55 @@ private func testPacketLayouts() {
     let header800 = SiqiKoveProtocol.videoFormatHeader(width: 800, height: 480)
     expect(header800[65] == 0x03 && header800[66] == 0x20 && header800[67] == 0x01 && header800[68] == 0xE0,
            "800x480 video header bytes mismatch")
+
+    // Verify Yunmo (625X) wire framing, slip recovery, 32B-aligned JPEG, dimensions & ACK
+    let yunmoFrame = KoveYunmoProtocol.simple(0x32, Data([0, 0, 0, 0, 2, 0x80, 1, 0xE0]))
+    let noisy = Data([0x11, 0xFE, 0xFE]) + yunmoFrame
+    var offset = 0
+    let parsedYunmo = try! KoveYunmoProtocol.read { n in
+        let end = min(noisy.count, offset + n)
+        let slice = noisy.subdata(in: offset..<end)
+        offset = end
+        return slice
+    }
+    expect(parsedYunmo.command == 0x32, "yunmo command mismatch")
+    let yunmoDims = KoveYunmoProtocol.dimensions(parsedYunmo.payload)
+    expect(yunmoDims?.width == 640 && yunmoDims?.height == 480, "yunmo dimensions mismatch")
+    expect(KoveYunmoProtocol.ack(Data([0, 5, 0, 0, 0])) == 5, "yunmo ack mismatch")
+    let yunmoJpeg = try! KoveYunmoProtocol.jpeg(Data([0xFF, 0xD8, 1, 2, 0xFF, 0xD9]), id: 3)
+    expect(yunmoJpeg.count == 72 && yunmoJpeg[4] == 0x1D && yunmoJpeg[8] == 6 && yunmoJpeg[16] == 3,
+           "yunmo jpeg framing mismatch")
+
+    // Verify Erya wire framing ("OK" rounding odd height + "EY" control JSON)
+    let eryaStart = KoveEryaProtocol.start(width: 640, height: 480)
+    expect(eryaStart.count == 16 && eryaStart[3] == 4 && eryaStart[12] == 0xE0 && eryaStart[13] == 0x01,
+           "erya start packet mismatch")
+    let okData = Data([0x4F, 0x4B, 0, 0, 0, 0, 0x00, 0x04, 0xCF, 0x01, 0, 0xA4, 0x01])
+    var okOff = 0
+    let okReply = try! KoveEryaProtocol.read { n in
+        let slice = okData.subdata(in: okOff..<(okOff + n)); okOff += n; return slice
+    }
+    guard case .parameters(let p) = okReply, p.width == 1024, p.height == 464, p.encoding == 420 else {
+        expect(false, "erya OK reply mismatch")
+        return
+    }
+    let jsonBytes = Data("{\"fun\":\"closeHeart\",\"type\":1}".utf8)
+    let eyCtrl = Data([0x45, 0x59, 0, 0, 0, UInt8(jsonBytes.count), 0, 0, 0, 0]) + jsonBytes
+    var eyOff = 0
+    let ctrlJson = try! KoveEryaProtocol.readControl { n in
+        let slice = eyCtrl.subdata(in: eyOff..<(eyOff + n)); eyOff += n; return slice
+    }
+    expect(ctrlJson["fun"] as? String == "closeHeart", "erya EY control mismatch")
+
+    // Verify KoveByteCat & KoveJsonStreamAssembler
+    var seq: UInt16 = 0
+    let chunks = KoveByteCat.encode("{\"msg_id\":27,\"func\":\"PAIR\",\"act\":\"get_pairinfo\"}", sequence: &seq)
+    expect(chunks.count == 1 && chunks[0].count == 104 && chunks[0][0] == 0xFE && seq == 1, "byteCat mismatch")
+    var asm = KoveJsonStreamAssembler()
+    let streamRaw = Data("{\"act\":\"send_pairresult\",\"result\":1}{\"msg_id\":13}".utf8)
+    expect(asm.append(streamRaw.prefix(20)).isEmpty, "partial json should buffer")
+    let completed = asm.append(streamRaw.dropFirst(20))
+    expect(completed.count == 2, "json assembler failed to emit 2 objects")
 }
 
 private func testServerLoopback() throws {

@@ -38,14 +38,23 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class CarLifeLocalReceiver {
     private static final String TAG = "CarLifeLocalReceiver";
     private static final String[] CARLIFE_PACKAGES = new String[]{
-            "com.baidu.carlife",
-            "com.baidu.carlife.xiaomi",
-            "com.baidu.carlife.honor",
-            "com.baidu.carlife.vivo",
             "com.miui.carlink",
             "com.xiaomi.carlink",
             "com.miui.carwith",
-            "com.xiaomi.carwith"
+            "com.xiaomi.carwith",
+            "com.heytap.ucar",
+            "com.oplus.ucar",
+            "com.coloros.ucar",
+            "com.vivo.car.networking",
+            "com.vivo.carlauncher",
+            "com.vivo.car",
+            "com.hihonor.carlink",
+            "com.huawei.hicar",
+            "com.meizu.flyme.link",
+            "com.baidu.carlife.xiaomi",
+            "com.baidu.carlife.oppo",
+            "com.baidu.carlife.vivo",
+            "com.baidu.carlife.honor"
     };
 
     public enum State {
@@ -233,7 +242,7 @@ public class CarLifeLocalReceiver {
             latestIdrFrame = null;
         }
 
-        updateState(State.DISCOVERING, "正在等待本机 CarLife+ 接入（127.0.0.1:7240）...");
+        updateState(State.DISCOVERING, "正在等待系统自带车联（CarLife 通道）接入 127.0.0.1:7240...");
         startUdpDiscoveryListener();
         startConnectLoop();
     }
@@ -880,8 +889,9 @@ public class CarLifeLocalReceiver {
     }
 
     /**
-     * Launches an installed CarLife+ / Carlink companion app on this Android phone.
-     * Returns the package name launched, or null if none is installed.
+     * Launches the phone manufacturer's built-in smart car-link app (CarWith / OPPO Car+ /
+     * vivo Jovi InCar / Honor CarLink / HiCar) via CarLife channel.
+     * Deliberately avoids standalone store Baidu CarLife+ which rejects uncertified HU.
      */
     public static String launchLocalCarLifeApp(Context ctx) {
         if (ctx == null) return null;
@@ -895,5 +905,31 @@ public class CarLifeLocalReceiver {
             }
         }
         return null;
+    }
+
+    public static String getBrandCarLinkGuide() {
+        String brand = ((android.os.Build.MANUFACTURER + " " + android.os.Build.BRAND)).toLowerCase(java.util.Locale.US);
+        String preferred;
+        if (brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco")) {
+            preferred = "小米/Redmi：系统「设置 › 更多连接 › CarWith / 智能车载 › 连接车机 › 选择 百度 CarLife」";
+        } else if (brand.contains("oppo") || brand.contains("oneplus") || brand.contains("realme")) {
+            preferred = "OPPO/一加/真我：系统「设置 › 连接与共享 › Car+ 车联 › 连接车辆 › 选 CarLife 通道」";
+        } else if (brand.contains("vivo") || brand.contains("iqoo")) {
+            preferred = "vivo/iQOO：系统「设置 › 其他网络与连接 › 智能车载 (Jovi InCar) › 选 CarLife 通道」";
+        } else if (brand.contains("honor")) {
+            preferred = "荣耀：系统「设置 › 更多连接 › 荣耀车联 › 选 CarLife 通道」";
+        } else if (brand.contains("huawei")) {
+            preferred = "华为：系统「设置 › 更多连接 › 智慧车联 / HiCar」";
+        } else {
+            preferred = "请打开手机「系统设置 › 更多连接 / 连接与共享」进入系统自带车联功能并选择「CarLife 通道」";
+        }
+        return "⚠️ 请使用手机系统自带车联的 CarLife 通道（切勿去应用商店下载最新版独立「百度 CarLife+」，新版会校验车机白名单并提示「车机端未认证」后自动退出）：\n\n"
+                + "【当前机型入口】\n" + preferred + "\n\n"
+                + "【主流机型完整路径参考】\n"
+                + "• 小米/Redmi：设置 › 更多连接 › CarWith › 百度 CarLife\n"
+                + "• OPPO/一加/真我：设置 › 连接与共享 › Car+ 车联 › CarLife\n"
+                + "• vivo/iQOO：设置 › 其他网络与连接 › 智能车载 › CarLife\n"
+                + "• 荣耀：设置 › 更多连接 › 荣耀车联 › CarLife\n\n"
+                + "提示：蓝牙设备选择「头盔耳机蓝牙」即可正常触发并保住耳机声音；使用前确保后台已彻底关闭「思骑出行」。";
     }
 }

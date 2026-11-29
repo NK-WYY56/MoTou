@@ -6,6 +6,9 @@ import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothGatt;
 import android.bluetooth.BluetoothGattCallback;
+import android.bluetooth.BluetoothGattCharacteristic;
+import android.bluetooth.BluetoothGattDescriptor;
+import android.bluetooth.BluetoothGattService;
 import android.bluetooth.BluetoothProfile;
 import android.bluetooth.le.BluetoothLeScanner;
 import android.bluetooth.le.ScanCallback;
@@ -16,13 +19,30 @@ import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelUuid;
 import android.util.Log;
+
+import com.carplay.siqirelay.carplay.DiPlayConfigOptimizer;
+
+import org.json.JSONObject;
+
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.UUID;
 
 /**
  * BLE Scanner and Manager targeting Kove / 思骑仪表 (CQKY_xxxx / Thinkerride).
  */
 public class KoveBleScanner {
     private static final String TAG = "KoveBleScanner";
+    public static final UUID THINKERRIDE_SERVICE_UUID = UUID.fromString("0000e0ff-3c17-d293-8e48-14fe2e4da212");
+    private static final UUID CHAR_WRITE_UUID = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb");
+    private static final UUID CHAR_NOTIFY_UUID = UUID.fromString("0000ffe2-0000-1000-8000-00805f9b34fb");
+    private static final UUID CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
     public interface BleListener {
         void onClusterBleConnected(String name, String mac);
@@ -36,10 +56,28 @@ public class KoveBleScanner {
     private BluetoothAdapter bluetoothAdapter;
     private BluetoothLeScanner bleScanner;
     private BluetoothGatt bluetoothGatt;
+    private BluetoothGattCharacteristic writeChar;
     private volatile boolean isScanning = false;
     private volatile boolean isConnected = false;
     private volatile boolean paused = false;
     private volatile boolean stopped = false;
+
+    private final ArrayDeque<byte[]> pendingWrites = new ArrayDeque<>();
+    private final int[] byteCatSeq = new int[]{0};
+    private final KoveYunmoProtocol.JsonStreamAssembler jsonAssembler = new KoveYunmoProtocol.JsonStreamAssembler();
+    private boolean pumpingWrites = false;
+    private boolean thinkerPairConfirmed = false;
+    private final Runnable thinkerHeartbeatRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (stopped || !isConnected || bluetoothGatt == null) return;
+            DiPlayConfigOptimizer.BikePresetSpec spec = DiPlayConfigOptimizer.getActivePresetSpec(context);
+            if (spec.usesThinkerBleHandshake) {
+                enqueueThinkerJson("{\"msg_id\":25,\"msg_type\":24,\"msg_source\":2,\"status\":1}", spec.byteCatBLE);
+                handler.postDelayed(this, 5000L);
+            }
+        }
+    };
 
     public KoveBleScanner(Context context) {
         this.context = context.getApplicationContext();
@@ -134,11 +172,15 @@ public class KoveBleScanner {
                 }
             }
             String mac = device.getAddress();
+            boolean hasThinkerUuid = result.getScanRecord() != null
+                    && result.getScanRecord().getServiceUuids() != null
+                    && result.getScanRecord().getServiceUuids().contains(new ParcelUuid(THINKERRIDE_SERVICE_UUID));
 
-            if (name != null && (name.startsWith("CQKY_") || name.contains("Thinker") || name.contains("Siki"))) {
-                Log.i(TAG, ">>> Found Target Bike Cluster BLE: " + name + " [" + mac + "]");
+            if (hasThinkerUuid || (name != null && (name.startsWith("CQKY_") || name.contains("Thinker") || name.contains("Siki") || name.contains("KOVE")))) {
+                String label = (name != null && !name.isEmpty()) ? name : "ThinkerRide-" + mac;
+                Log.i(TAG, ">>> Found Target Bike Cluster BLE: " + label + " [" + mac + "]");
                 stopScan();
-                connectDevice(device, name);
+                connectDevice(device, label);
             }
         }
 
@@ -158,6 +200,11 @@ public class KoveBleScanner {
         closeGattQuietly(bluetoothGatt);
         bluetoothGatt = null;
         try {
+            pendingWrites.clear();
+            pumpingWrites = false;
+            thinkerPairConfirmed = false;
+            byteCatSeq[0] = 0;
+            writeChar = null;
             bluetoothGatt = device.connectGatt(context, false, new BluetoothGattCallback() {
                 @Override
                 public void onConnectionStateChange(BluetoothGatt gatt, int status, int newState) {
@@ -168,6 +215,9 @@ public class KoveBleScanner {
                         try { gatt.discoverServices(); } catch (SecurityException ignored) {}
                     } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                         isConnected = false;
+                        thinkerPairConfirmed = false;
+                        writeChar = null;
+                        handler.removeCallbacks(thinkerHeartbeatRunnable);
                         Log.i(TAG, "Cluster BLE Disconnected");
                         closeGattQuietly(gatt);
                         synchronized (KoveBleScanner.this) {
@@ -181,10 +231,100 @@ public class KoveBleScanner {
                         }
                     }
                 }
+
+                @Override
+                public void onServicesDiscovered(BluetoothGatt gatt, int status) {
+                    DiPlayConfigOptimizer.BikePresetSpec spec = DiPlayConfigOptimizer.getActivePresetSpec(context);
+                    if (!spec.usesThinkerBleHandshake || status != BluetoothGatt.GATT_SUCCESS) return;
+                    BluetoothGattService svc = gatt.getService(THINKERRIDE_SERVICE_UUID);
+                    if (svc == null) return;
+                    BluetoothGattCharacteristic w = svc.getCharacteristic(CHAR_WRITE_UUID);
+                    BluetoothGattCharacteristic n = svc.getCharacteristic(CHAR_NOTIFY_UUID);
+                    if (w == null || n == null) return;
+                    writeChar = w;
+                    gatt.setCharacteristicNotification(n, true);
+                    BluetoothGattDescriptor cccd = n.getDescriptor(CCCD_UUID);
+                    if (cccd != null) {
+                        cccd.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                        gatt.writeDescriptor(cccd);
+                    } else {
+                        startThinkerBleHandshake(spec);
+                    }
+                }
+
+                @Override
+                public void onDescriptorWrite(BluetoothGatt gatt, BluetoothGattDescriptor descriptor, int status) {
+                    DiPlayConfigOptimizer.BikePresetSpec spec = DiPlayConfigOptimizer.getActivePresetSpec(context);
+                    if (spec.usesThinkerBleHandshake && status == BluetoothGatt.GATT_SUCCESS) {
+                        startThinkerBleHandshake(spec);
+                    }
+                }
+
+                @Override
+                public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic) {
+                    DiPlayConfigOptimizer.BikePresetSpec spec = DiPlayConfigOptimizer.getActivePresetSpec(context);
+                    if (!spec.usesThinkerBleHandshake) return;
+                    byte[] data = characteristic.getValue();
+                    List<String> msgs = jsonAssembler.append(data);
+                    for (String raw : msgs) {
+                        try {
+                            JSONObject obj = new JSONObject(raw);
+                            if ("send_pairresult".equals(obj.optString("act")) && obj.optInt("result", 0) == 1 && !thinkerPairConfirmed) {
+                                thinkerPairConfirmed = true;
+                                Log.i(TAG, "ThinkerRide BLE pair confirmed for " + spec.title + " -> triggering cluster mirror start");
+                                enqueueThinkerJson("{\"msg_id\":25,\"msg_type\":23,\"msg_source\":2,\"status\":1}", spec.byteCatBLE);
+                                enqueueThinkerJson("{\"msg_id\":25,\"msg_type\":21,\"msg_source\":2,\"status\":1}", spec.byteCatBLE);
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                }
             });
         } catch (SecurityException se) {
             Log.w(TAG, "connectGatt permission missing: " + se.getMessage());
         }
+    }
+
+    private void startThinkerBleHandshake(DiPlayConfigOptimizer.BikePresetSpec spec) {
+        String date = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date());
+        enqueueThinkerJson("{\"msg_id\":27,\"func\":\"PAIR\",\"act\":\"get_pairinfo\"}", spec.byteCatBLE);
+        enqueueThinkerJson("{\"msg_id\":13}", spec.byteCatBLE);
+        enqueueThinkerJson("{\"msg_id\":25,\"msg_type\":18,\"msg_source\":2,\"language\":2}", spec.byteCatBLE);
+        enqueueThinkerJson("{\"msg_id\":11,\"time\":\"" + date + "\",\"tag\":-1}", spec.byteCatBLE);
+        handler.removeCallbacks(thinkerHeartbeatRunnable);
+        handler.postDelayed(thinkerHeartbeatRunnable, 5000L);
+    }
+
+    private void enqueueThinkerJson(String json, boolean byteCat) {
+        synchronized (pendingWrites) {
+            if (byteCat) {
+                pendingWrites.addAll(KoveYunmoProtocol.byteCat(json, byteCatSeq));
+            } else {
+                pendingWrites.add(json.getBytes(StandardCharsets.UTF_8));
+            }
+        }
+        handler.post(this::pumpThinkerWrites);
+    }
+
+    @SuppressLint("MissingPermission")
+    private void pumpThinkerWrites() {
+        if (pumpingWrites || stopped || bluetoothGatt == null || writeChar == null) return;
+        byte[] next;
+        synchronized (pendingWrites) {
+            next = pendingWrites.pollFirst();
+        }
+        if (next == null) return;
+        pumpingWrites = true;
+        try {
+            writeChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+            writeChar.setValue(next);
+            bluetoothGatt.writeCharacteristic(writeChar);
+        } catch (Exception e) {
+            Log.w(TAG, "Thinker BLE write notice: " + e.getMessage());
+        }
+        handler.postDelayed(() -> {
+            pumpingWrites = false;
+            pumpThinkerWrites();
+        }, 150L);
     }
 
     @SuppressLint("MissingPermission")

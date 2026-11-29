@@ -13,6 +13,8 @@ import android.os.IBinder;
 import android.view.KeyEvent;
 import android.view.View;
 import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -50,10 +52,12 @@ public class SettingsActivity extends Activity {
     private Button btnIconXl;
     private Button btnIconLarge;
     private Button btnIconStd;
+    private Button btnKoveNetworkConfig;
     private Button btnResolutionTuner;
     private Button btnOptimizeConfig;
     private Button btnForceIdr;
     private Button btnScanUsb;
+    private Button btnFirstLaunchGuide;
     private Button btnDiPlayAdvanced;
     private Button btnKeyUp;
     private Button btnKeyDown;
@@ -159,11 +163,13 @@ public class SettingsActivity extends Activity {
         btnIconXl = findViewById(R.id.btn_icon_xl);
         btnIconLarge = findViewById(R.id.btn_icon_large);
         btnIconStd = findViewById(R.id.btn_icon_std);
+        btnKoveNetworkConfig = findViewById(R.id.btn_kove_network_config);
         btnResolutionTuner = findViewById(R.id.btn_resolution_tuner);
         btnOptimizeConfig = findViewById(R.id.btn_optimize_config);
 
         btnForceIdr = findViewById(R.id.btn_force_idr);
         btnScanUsb = findViewById(R.id.btn_scan_usb);
+        btnFirstLaunchGuide = findViewById(R.id.btn_first_launch_guide);
         btnDiPlayAdvanced = findViewById(R.id.btn_diplay_advanced);
         btnKeyUp = findViewById(R.id.btn_key_up);
         btnKeyDown = findViewById(R.id.btn_key_down);
@@ -206,10 +212,12 @@ public class SettingsActivity extends Activity {
         setSecondaryText(R.id.tv_credits_summary);
 
         DiPlayStyle.styleSecondaryButton(btnBack, palette);
+        DiPlayStyle.styleSecondaryButton(btnKoveNetworkConfig, palette);
         DiPlayStyle.styleSecondaryButton(btnResolutionTuner, palette);
         DiPlayStyle.styleSecondaryButton(btnOptimizeConfig, palette);
         DiPlayStyle.styleSecondaryButton(btnForceIdr, palette);
         DiPlayStyle.styleSecondaryButton(btnScanUsb, palette);
+        DiPlayStyle.styleSecondaryButton(btnFirstLaunchGuide, palette);
         DiPlayStyle.stylePrimaryButton(btnDiPlayAdvanced, palette);
         DiPlayStyle.styleSecondaryButton(btnOpenSourceCredits, palette);
         DiPlayStyle.styleSecondaryButton(btnAuthorGithub, palette);
@@ -270,6 +278,7 @@ public class SettingsActivity extends Activity {
         });
 
         rowBikeModelPicker.setOnClickListener(v -> showBikeModelPickerDialog());
+        btnKoveNetworkConfig.setOnClickListener(v -> showKoveNetworkConfigDialog());
         btnResolutionTuner.setOnClickListener(v -> startActivity(new Intent(this, ResolutionTunerActivity.class)));
 
         btnIconXl.setOnClickListener(v -> applyIconPreset(DiPlayConfigOptimizer.ICON_MODE_XL, "已选超大图标"));
@@ -291,6 +300,8 @@ public class SettingsActivity extends Activity {
                 Toast.makeText(this, "正在扫描 USB CarPlay 盒子...", Toast.LENGTH_SHORT).show();
             }
         });
+
+        btnFirstLaunchGuide.setOnClickListener(v -> MainActivity.showFirstLaunchGuideDialog(this, false));
 
         btnDiPlayAdvanced.setOnClickListener(v -> {
             try {
@@ -320,6 +331,73 @@ public class SettingsActivity extends Activity {
         btnOpenSourceCredits.setOnClickListener(v -> showOpenSourceCreditsDialog());
         btnAuthorGithub.setOnClickListener(v -> openExternalUrl(AUTHOR_GITHUB_URL));
         btnAuthorDouyin.setOnClickListener(v -> openExternalUrl(AUTHOR_DOUYIN_URL));
+    }
+
+    private void showKoveNetworkConfigDialog() {
+        final android.widget.LinearLayout root = new android.widget.LinearLayout(this);
+        root.setOrientation(android.widget.LinearLayout.VERTICAL);
+        int pad = (int) (18 * getResources().getDisplayMetrics().density);
+        root.setPadding(pad, pad / 2, pad, 0);
+
+        final TextView hint = new TextView(this);
+        hint.setText("适用于凯越 625X（Yunmo TCP 8200）及官方仪表 Erya（11111/11113）直连 IP；思骑仪表的凯越 450RR / 450 Rally / 800X 无需修改。");
+        hint.setTextSize(12f);
+        hint.setTextColor(palette.textSecondary);
+        root.addView(hint);
+
+        final android.widget.EditText etIp = new android.widget.EditText(this);
+        etIp.setHint("仪表热点 IP（默认 192.168.4.1 / 192.168.0.1）");
+        etIp.setText(DiPlayConfigOptimizer.getKoveTargetIp(this));
+        etIp.setSingleLine(true);
+        root.addView(etIp);
+
+        final android.widget.EditText etVideoPort = new android.widget.EditText(this);
+        etVideoPort.setHint("Erya 视频端口（默认 11111）");
+        etVideoPort.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        etVideoPort.setText(String.valueOf(DiPlayConfigOptimizer.getEryaVideoPort(this)));
+        etVideoPort.setSingleLine(true);
+        root.addView(etVideoPort);
+
+        final android.widget.EditText etCtrlPort = new android.widget.EditText(this);
+        etCtrlPort.setHint("Erya 控制端口（默认 11113）");
+        etCtrlPort.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        etCtrlPort.setText(String.valueOf(DiPlayConfigOptimizer.getEryaControlPort(this)));
+        etCtrlPort.setSingleLine(true);
+        root.addView(etCtrlPort);
+
+        new AlertDialog.Builder(this)
+                .setTitle("625X / Erya 直连 IP 与端口")
+                .setView(root)
+                .setPositiveButton("保存并重连", (dialog, which) -> {
+                    String ip = etIp.getText() != null ? etIp.getText().toString().trim() : "";
+                    if (ip.isEmpty()) ip = "192.168.4.1";
+                    int vPort = 11111;
+                    int cPort = 11113;
+                    try {
+                        vPort = Integer.parseInt(etVideoPort.getText().toString().trim());
+                    } catch (Exception ignored) {}
+                    try {
+                        cPort = Integer.parseInt(etCtrlPort.getText().toString().trim());
+                    } catch (Exception ignored) {}
+                    DiPlayConfigOptimizer.setKoveTargetIp(this, ip);
+                    DiPlayConfigOptimizer.setEryaPorts(this, vPort, cPort);
+                    if (bridgeService != null) {
+                        bridgeService.notifyBorderPresetUpdated();
+                    }
+                    updatePresetButtonsUi();
+                    Toast.makeText(this, "已保存直连参数：" + ip + " (" + vPort + "/" + cPort + ")", Toast.LENGTH_SHORT).show();
+                })
+                .setNeutralButton("恢复默认", (dialog, which) -> {
+                    DiPlayConfigOptimizer.setKoveTargetIp(this, "192.168.4.1");
+                    DiPlayConfigOptimizer.setEryaPorts(this, 11111, 11113);
+                    if (bridgeService != null) {
+                        bridgeService.notifyBorderPresetUpdated();
+                    }
+                    updatePresetButtonsUi();
+                    Toast.makeText(this, "已恢复默认 IP 192.168.4.1 / 11111 / 11113", Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void openExternalUrl(String url) {
@@ -408,6 +486,10 @@ public class SettingsActivity extends Activity {
         if (tvBikeModelDesc != null) {
             tvBikeModelDesc.setText(spec.description);
         }
+        if (btnKoveNetworkConfig != null) {
+            btnKoveNetworkConfig.setVisibility(spec.transport != DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE
+                    ? View.VISIBLE : View.GONE);
+        }
 
         int iconMode = DiPlayConfigOptimizer.getIconSizeMode(this);
         DiPlayStyle.styleSegmentedButton(btnIconXl, palette, iconMode == DiPlayConfigOptimizer.ICON_MODE_XL);
@@ -442,7 +524,9 @@ public class SettingsActivity extends Activity {
                 "3. DiAuto (GNU AGPL-3.0)\n" +
                 "   • 仓库: https://github.com/shihabal3amri/DiAuto\n" +
                 "   • 作用: 内置设置页与简洁卡片界面风格参考\n\n" +
-                "4. 上游协议与第三方依赖致谢：\n" +
+                "4. MOTO-HUB (GNU AGPL-3.0)\n" +
+                "   • 作用: ThinkerRide BLE / Yunmo / Erya 协议与凯越车型适配参考\n\n" +
+                "5. 上游协议与第三方依赖致谢：\n" +
                 "   • LIVI (github.com/f-io/LIVI) & Showcase (github.com/amineross/showcase)\n" +
                 "   • SpeexDSP 1.2.1 (BSD-3-Clause) · Concentus (Opus BSD)\n" +
                 "   • AndroidX / Jetpack Compose / JmDNS (Apache-2.0) · Bouncy Castle (MIT)\n\n" +

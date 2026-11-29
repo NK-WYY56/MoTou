@@ -22,6 +22,8 @@ final class SiqiKoveOutput {
         viewportTop: Int = 78,
         viewportHeight: Int = 484,
         overscanX: Double = 1.0,
+        thinkerBLEEnabled: Bool = false,
+        thinkerBLEByteCat: Bool = false,
         onState: @escaping (String) -> Void,
         onSnapshot: @escaping (SiqiClusterSnapshot) -> Void = { _ in },
         onLog: @escaping (String) -> Void,
@@ -36,6 +38,8 @@ final class SiqiKoveOutput {
             viewportTop: viewportTop,
             viewportHeight: viewportHeight,
             overscanX: overscanX,
+            thinkerBLEEnabled: thinkerBLEEnabled,
+            thinkerBLEByteCat: thinkerBLEByteCat,
             onState: onState,
             onSnapshot: onSnapshot,
             onLog: onLog,
@@ -69,6 +73,8 @@ final class SiqiKoveOutput {
         let viewportTop: Int
         let viewportHeight: Int
         let overscanX: Double
+        let thinkerBLEEnabled: Bool
+        let thinkerBLEByteCat: Bool
         let onState: (String) -> Void
         let onSnapshot: (SiqiClusterSnapshot) -> Void
         let onLog: (String) -> Void
@@ -85,6 +91,7 @@ final class SiqiKoveOutput {
         private var encoded: Result<H264EncodedFrame, Error>?
 
         private let server = SiqiKoveServer()
+        private let ble = KoveThinkerBLE()
         private var decoder: TailingH264Decoder?
         private var encoder: H264Encoder?
         private var pixelBufferPool: CVPixelBufferPool?
@@ -105,6 +112,8 @@ final class SiqiKoveOutput {
             viewportTop: Int,
             viewportHeight: Int,
             overscanX: Double,
+            thinkerBLEEnabled: Bool,
+            thinkerBLEByteCat: Bool,
             onState: @escaping (String) -> Void,
             onSnapshot: @escaping (SiqiClusterSnapshot) -> Void,
             onLog: @escaping (String) -> Void,
@@ -120,6 +129,8 @@ final class SiqiKoveOutput {
             self.viewportTop = clampedTop
             self.viewportHeight = max(64, min(viewportHeight, safeH - clampedTop))
             self.overscanX = max(1.0, overscanX)
+            self.thinkerBLEEnabled = thinkerBLEEnabled
+            self.thinkerBLEByteCat = thinkerBLEByteCat
             self.onState = onState
             self.onSnapshot = onSnapshot
             self.onLog = onLog
@@ -172,6 +183,14 @@ final class SiqiKoveOutput {
             do {
                 try server.start(videoWidth: streamWidth, videoHeight: streamHeight)
                 onLog("思骑仪表推流模式：\(videoMode.title) · 输出 \(streamWidth)×\(streamHeight)（有效视口 y=\(viewportTop), h=\(viewportHeight)）@ 30 FPS")
+                if thinkerBLEEnabled {
+                    ble.start(byteCat: thinkerBLEByteCat, onLog: onLog, onState: { [weak self] msg in
+                        guard let self, self.active else { return }
+                        DispatchQueue.main.async { [weak self] in
+                            self?.onState(msg)
+                        }
+                    })
+                }
             } catch {
                 onLog("思骑服务启动失败：\(error.localizedDescription)")
                 DispatchQueue.main.async { [weak self] in
@@ -197,6 +216,7 @@ final class SiqiKoveOutput {
                 cancelled = true
                 acceptingFrames = false
             }
+            ble.stop()
             server.stop()
         }
 
@@ -540,6 +560,7 @@ final class SiqiKoveOutput {
 
         func close() {
             lock.synchronized { acceptingFrames = false }
+            ble.stop()
             server.stop()
             decoder?.invalidate()
             decoder = nil

@@ -7,6 +7,9 @@ protocol SiqiSettingsDelegate: AnyObject {
     var isMFiIdentityLoaded: Bool { get }
     var selectedBikePreset: SiqiBikePreset { get set }
     var customDisplayProfile: SiqiCustomDisplayProfile { get set }
+    var koveTargetIP: String { get set }
+    var eryaVideoPort: UInt16 { get set }
+    var eryaControlPort: UInt16 { get set }
     var selectedIconPreset: SiqiIconSizePreset { get set }
     var selectedVideoMode: SiqiVideoMode { get set }
     var selectedAppearance: ReceiverConfiguration.Appearance { get set }
@@ -20,6 +23,7 @@ protocol SiqiSettingsDelegate: AnyObject {
     func forceClusterKeyframe()
     func triggerSimulatedKey(_ action: SiqiKeyAction)
     func showGuideSheet(from presenter: UIViewController)
+    func showFirstLaunchGuide(from presenter: UIViewController, firstLaunch: Bool)
     func didUpdateWiFiPresets()
 }
 
@@ -38,6 +42,7 @@ final class SiqiSettingsViewController: UIViewController {
     // Display preset controls
     private let bikePresetMenuButton = SiqiButton(title: "", variant: .secondary, fontSize: 14, height: 46)
     private let bikeDescLabel = SiqiStyle.makeSecondaryLabel("", size: 12)
+    private let koveNetworkConfigButton = SiqiButton(title: "", variant: .secondary, fontSize: 13, height: 42)
     private var iconButtons: [SiqiButton] = []
     private var videoModeButtons: [SiqiButton] = []
     private var appearanceButtons: [SiqiButton] = []
@@ -146,6 +151,11 @@ final class SiqiSettingsViewController: UIViewController {
         }, for: .touchUpInside)
         card.stack.addArrangedSubview(bikePresetMenuButton)
         card.stack.addArrangedSubview(bikeDescLabel)
+
+        koveNetworkConfigButton.addAction(UIAction { [weak self] _ in
+            self?.showKoveNetworkConfigAlert()
+        }, for: .touchUpInside)
+        card.stack.addArrangedSubview(koveNetworkConfigButton)
 
         // 手动调节分辨率 / 保存与导出（解决其他思骑仪表黑屏与拉伸）
         let tunerBtn = SiqiButton(title: "手动调节分辨率 / 保存与导出（黑屏适配）  ›", variant: .secondary, fontSize: 13, height: 42)
@@ -310,6 +320,13 @@ final class SiqiSettingsViewController: UIViewController {
         }, for: .touchUpInside)
         card.stack.addArrangedSubview(horizontalRow([refreshBtn, logBtn], spacing: 10))
 
+        let firstGuideBtn = SiqiButton(title: "首次使用与连接避坑说明（必看）", variant: .secondary, fontSize: 13, height: 42)
+        firstGuideBtn.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.delegate?.showFirstLaunchGuide(from: self, firstLaunch: false)
+        }, for: .touchUpInside)
+        card.stack.addArrangedSubview(firstGuideBtn)
+
         let guideBtn = SiqiButton(title: "5G 联网与息屏投屏设置教程", variant: .secondary, fontSize: 13, height: 42)
         guideBtn.addAction(UIAction { [weak self] _ in
             guard let self else { return }
@@ -349,6 +366,7 @@ final class SiqiSettingsViewController: UIViewController {
         let summary = SiqiStyle.makeSecondaryLabel(
             "摩投 (iOS) 遵循原始开源协议并致敬以下开源项目：\n" +
             "• CarWithin (github.com/xmz28/CarWithin, GPL-3.0 / AGPL-3.0)\n" +
+            "• MOTO-HUB (github.com/nicola1573/MOTO-HUB, AGPL-3.0)\n" +
             "• DiPlay (github.com/shihabal3amri/DiPlay, GPL-3.0)\n" +
             "• xcertplay (github.com/shilapi/xcertplay, GPL-3.0)\n" +
             "• DiAuto UI (github.com/shihabal3amri/DiAuto, AGPL-3.0)\n" +
@@ -386,6 +404,11 @@ final class SiqiSettingsViewController: UIViewController {
         guard let d = delegate else { return }
         bikePresetMenuButton.setTitle("当前车型：\(d.selectedBikePreset.title)   ›", for: .normal)
         bikeDescLabel.text = d.selectedBikePreset.description
+        koveNetworkConfigButton.isHidden = (d.selectedBikePreset.transport == .thinkerRide)
+        koveNetworkConfigButton.setTitle(
+            "625X / Erya 直连 IP 与端口：\(d.koveTargetIP) (\(d.eryaVideoPort)/\(d.eryaControlPort))  ›",
+            for: .normal
+        )
 
         for (idx, btn) in iconButtons.enumerated() {
             btn.apply(variant: .segmented(selected: idx == d.selectedIconPreset.rawValue))
@@ -452,6 +475,53 @@ final class SiqiSettingsViewController: UIViewController {
         audioRouteLabel.text = outputs.isEmpty ? "当前音频输出：默认扬声器（点右侧图标切换）" : "当前音频输出：\(outputs)"
     }
 
+    private func showKoveNetworkConfigAlert() {
+        guard let d = delegate else { return }
+        let alert = UIAlertController(
+            title: "625X / Erya 直连 IP 与端口",
+            message: "适用于凯越 625X（Yunmo TCP 8200）及官方仪表 Erya（11111/11113）；思骑仪表的凯越 450RR / 450 Rally / 800X 无需设置。",
+            preferredStyle: .alert
+        )
+        alert.addTextField { tf in
+            tf.placeholder = "仪表热点 IP（默认 192.168.4.1）"
+            tf.text = d.koveTargetIP
+            tf.keyboardType = .decimalPad
+        }
+        alert.addTextField { tf in
+            tf.placeholder = "Erya 视频端口（默认 11111）"
+            tf.text = "\(d.eryaVideoPort)"
+            tf.keyboardType = .numberPad
+        }
+        alert.addTextField { tf in
+            tf.placeholder = "Erya 控制端口（默认 11113）"
+            tf.text = "\(d.eryaControlPort)"
+            tf.keyboardType = .numberPad
+        }
+        alert.addAction(UIAlertAction(title: "保存并应用", style: .default) { [weak self, weak alert] _ in
+            guard let self, let delegate = self.delegate else { return }
+            let ip = (alert?.textFields?[0].text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            delegate.koveTargetIP = ip.isEmpty ? "192.168.4.1" : ip
+            if let v = UInt16((alert?.textFields?[1].text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)), v > 0 {
+                delegate.eryaVideoPort = v
+            }
+            if let c = UInt16((alert?.textFields?[2].text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)), c > 0 {
+                delegate.eryaControlPort = c
+            }
+            self.refreshState()
+            delegate.applyDisplaySettingsAndRestartIfNeeded()
+        })
+        alert.addAction(UIAlertAction(title: "恢复默认", style: .default) { [weak self] _ in
+            guard let self, let delegate = self.delegate else { return }
+            delegate.koveTargetIP = "192.168.4.1"
+            delegate.eryaVideoPort = 11111
+            delegate.eryaControlPort = 11113
+            self.refreshState()
+            delegate.applyDisplaySettingsAndRestartIfNeeded()
+        })
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        present(alert, animated: true)
+    }
+
     private func openBikePresetSubmenu() {
         guard let d = delegate else { return }
         let vc = SiqiBikePresetPickerViewController(selected: d.selectedBikePreset) { [weak self] chosen in
@@ -500,7 +570,8 @@ final class SiqiSettingsViewController: UIViewController {
             "4. DiAuto (GNU AGPL-3.0)\n" +
             "   • 仓库: https://github.com/shihabal3amri/DiAuto\n" +
             "   • 作用: 简洁卡片界面配色与设置页交互风格参考\n\n" +
-            "5. PlayPort & 第三方组件致谢：\n" +
+            "5. MOTO-HUB & PlayPort & 第三方组件致谢：\n" +
+            "   • MOTO-HUB (github.com/nicola1573/MOTO-HUB, AGPL-3.0，Yunmo / Erya / Thinker BLE 协议参考)\n" +
             "   • PlayPort (github.com/youcci/playport, GPL-3.0)\n" +
             "   • BigInt v5.4.0 (github.com/attaswift/BigInt, MIT)\n\n" +
             "CarPlay 为 Apple Inc. 注册商标；KOVE 标识仅作个人摩托车机互联界面展示。"
@@ -608,7 +679,7 @@ final class SiqiBikePresetPickerViewController: UIViewController {
 
         let listCard = SiqiCardView()
         listCard.stack.spacing = 10
-        listCard.stack.addArrangedSubview(SiqiStyle.makeKicker("已适配思骑出行车型"))
+        listCard.stack.addArrangedSubview(SiqiStyle.makeKicker("已适配凯越 / 思骑车型"))
 
         for preset in SiqiBikePreset.allCases {
             let isSelected = preset == selected
@@ -632,7 +703,7 @@ final class SiqiBikePresetPickerViewController: UIViewController {
         futureCard.stack.spacing = 6
         futureCard.stack.addArrangedSubview(SiqiStyle.makeKicker("后续车型扩展"))
         futureCard.stack.addArrangedSubview(SiqiStyle.makeSecondaryLabel(
-            "内置「思骑出行 / 凯越 450RR」实测预设，并新增「自定义分辨率」用于其他思骑仪表黑屏/拉伸调试。如需手动微调分辨率并导出实测参数，请返回上一页点「手动调节分辨率 / 保存与导出」。",
+            "内置凯越 450RR、450 Rally、800X（竖屏）、625X（Yunmo）与官方 Erya 预设，并保留「自定义分辨率」用于其他思骑仪表黑屏/拉伸调试。如需手动微调分辨率并导出实测参数，请返回上一页点「手动调节分辨率 / 保存与导出」。",
             size: 13
         ))
         stack.addArrangedSubview(futureCard)

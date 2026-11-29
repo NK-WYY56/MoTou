@@ -19,7 +19,7 @@
         android:layout_gravity="center"
         android:gravity="center"
         android:padding="24dp"
-        android:text="等待本机 CarLife+ 视频画面...\n确认已启动「百度 CarLife+」并建立本地连接"
+        android:text="等待系统自带车联 (CarLife 通道) 视频画面...\n请进入系统车联选择 CarLife 连接本地车机"
         android:textColor="#D0D8E8"
         android:textSize="15sp"
         android:lineSpacingMultiplier="1.3" />

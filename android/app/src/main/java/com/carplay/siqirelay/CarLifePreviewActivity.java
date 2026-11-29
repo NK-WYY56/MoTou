@@ -182,7 +182,7 @@ public class CarLifePreviewActivity extends Activity {
         if (tvEmpty != null) {
             tvEmpty.setVisibility(hasVideo ? View.GONE : View.VISIBLE);
             if (!hasVideo && cl != null) {
-                tvEmpty.setText(cl.getStatusText() + "\n请保持手机停留在投屏页面或确认百度 CarLife+ 已连接");
+                tvEmpty.setText(cl.getStatusText() + "\n请保持手机已启动「系统自带车联（CarLife 通道）」并建立本地连接");
             }
         }
         applyAspectRatio(cl != null ? cl.getNegotiatedWidth() : 1280, cl != null ? cl.getNegotiatedHeight() : 560);

@@ -21,6 +21,12 @@ struct ReceiverConfiguration {
     let deviceID: String
     var siqiKoveEnabled = true
     var siqiKoveVideoMode: SiqiVideoMode = .transcode
+    var siqiTransport: SiqiClusterTransport = .thinkerRide
+    var thinkerBLEEnabled = false
+    var thinkerBLEByteCat = false
+    var koveTargetIP = "192.168.4.1"
+    var eryaVideoPort: UInt16 = 11111
+    var eryaControlPort: UInt16 = 11113
     /// Output stream resolution written into the 69-byte SiQi header and H.264 encoder.
     var siqiStreamWidth = SiqiKoveProtocol.width
     var siqiStreamHeight = SiqiKoveProtocol.height

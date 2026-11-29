@@ -30,14 +30,26 @@ public class DiPlayConfigOptimizer {
     private static final String KEY_CUSTOM_VP_H = "custom_vp_h";
     private static final String KEY_CUSTOM_PHYSICAL_MM = "custom_physical_mm";
     private static final String KEY_CUSTOM_SQUARE_CORNERS = "custom_square_corners";
+    private static final String KEY_KOVE_TARGET_IP = "kove_target_ip";
+    private static final String KEY_ERYA_VIDEO_PORT = "kove_erya_video_port";
+    private static final String KEY_ERYA_CONTROL_PORT = "kove_erya_control_port";
 
     // Projection source modes (keeps wireless CarPlay relay default, adds local CarLife mode)
     public static final int SOURCE_MODE_CARPLAY = 0;
     public static final int SOURCE_MODE_CARLIFE = 1;
 
-    // Bike cluster model presets (add future motorcycle cluster profiles here)
+    // Bike cluster transport protocols
+    public static final int TRANSPORT_THINKERRIDE = 0;
+    public static final int TRANSPORT_YUNMO = 1;
+    public static final int TRANSPORT_ERYA = 2;
+
+    // Bike cluster model presets (synced with CarWithin Kove vehicle support)
     public static final int MODEL_KOVE_450RR = 0;
     public static final int MODEL_CUSTOM = 1;
+    public static final int MODEL_KOVE_450_RALLY = 2;
+    public static final int MODEL_KOVE_800X = 3;
+    public static final int MODEL_KOVE_625X = 4;
+    public static final int MODEL_KOVE_ERYA = 5;
 
     // Icon size presets (on 450RR 2560x1120 base: 1024x448 / 1280x560 / 1536x672, all 16px-aligned)
     public static final int ICON_MODE_XL = 0;       // 40%, 100mm -> Largest icons & lowest latency
@@ -48,6 +60,11 @@ public class DiPlayConfigOptimizer {
         public final int id;
         public final String title;
         public final String description;
+        public final int transport;
+        public final boolean usesThinkerBleHandshake;
+        public final boolean byteCatBLE;
+        public final String defaultTargetIp;
+        public final int targetFps;
         public final int streamWidth;
         public final int streamHeight;
         public final int baseWidth;
@@ -64,6 +81,11 @@ public class DiPlayConfigOptimizer {
                 int id,
                 String title,
                 String description,
+                int transport,
+                boolean usesThinkerBleHandshake,
+                boolean byteCatBLE,
+                String defaultTargetIp,
+                int targetFps,
                 int streamWidth,
                 int streamHeight,
                 int baseWidth,
@@ -79,6 +101,11 @@ public class DiPlayConfigOptimizer {
             this.id = id;
             this.title = title;
             this.description = description;
+            this.transport = transport;
+            this.usesThinkerBleHandshake = usesThinkerBleHandshake;
+            this.byteCatBLE = byteCatBLE;
+            this.defaultTargetIp = defaultTargetIp;
+            this.targetFps = targetFps;
             this.streamWidth = streamWidth;
             this.streamHeight = streamHeight;
             this.baseWidth = baseWidth;
@@ -185,6 +212,7 @@ public class DiPlayConfigOptimizer {
                     "推流 " + p.streamWidth + "×" + p.streamHeight
                             + " · 画布 " + p.canvasWidth + "×" + p.canvasHeight
                             + " · 视口 y=" + p.viewportTop + ", h=" + p.viewportHeight,
+                    TRANSPORT_THINKERRIDE, false, false, "", 30,
                     p.streamWidth, p.streamHeight,
                     p.canvasWidth, p.canvasHeight,
                     p.viewportTop, p.viewportHeight,
@@ -223,19 +251,68 @@ public class DiPlayConfigOptimizer {
     }
 
     /**
-     * Registered built-in bike cluster presets.
+     * Registered built-in bike cluster presets (Kove full lineup + custom slot).
      */
     private static final BikePresetSpec[] PRESETS = new BikePresetSpec[]{
             new BikePresetSpec(
                     MODEL_KOVE_450RR,
                     "凯越 450RR",
                     "直角无圆角黑边 · 四边等距留白 · 1:1 图标比例矫正",
+                    TRANSPORT_THINKERRIDE, false, false, "", 30,
                     1280, 640,
                     2560, 1120,
                     78, 484,
                     1.000f,
                     true,
                     "KOVE", "Kove", "Kove-450RR-CarPlay"
+            ),
+            new BikePresetSpec(
+                    MODEL_KOVE_450_RALLY,
+                    "凯越 450 Rally（实验）",
+                    "ThinkerRide H.264 1280×640 · 需 BLE ByteCat 配对并在仪表长按向上键",
+                    TRANSPORT_THINKERRIDE, true, true, "", 30,
+                    1280, 640,
+                    1280, 640,
+                    0, 640,
+                    1.000f,
+                    true,
+                    "KOVE", "Kove", "Kove-450Rally"
+            ),
+            new BikePresetSpec(
+                    MODEL_KOVE_800X,
+                    "凯越 800X（实验）",
+                    "ThinkerRide 竖屏 H.264 600×1024 · 需 BLE 通知配对发起投屏",
+                    TRANSPORT_THINKERRIDE, true, false, "", 30,
+                    600, 1024,
+                    600, 1024,
+                    0, 1024,
+                    1.000f,
+                    true,
+                    "KOVE", "Kove", "Kove-800X"
+            ),
+            new BikePresetSpec(
+                    MODEL_KOVE_625X,
+                    "凯越 625X（实验）",
+                    "Yunmo JPEG TCP 8200 @ 10 FPS · 默认仪表 IP 192.168.4.1（尺寸由仪表协商）",
+                    TRANSPORT_YUNMO, false, false, "192.168.4.1", 10,
+                    640, 480,
+                    640, 480,
+                    0, 480,
+                    1.000f,
+                    true,
+                    "KOVE", "Kove", "Kove-625X"
+            ),
+            new BikePresetSpec(
+                    MODEL_KOVE_ERYA,
+                    "凯越官方仪表 Erya（实验）",
+                    "Erya JPEG 420 TCP 11111/11113 @ 10 FPS · 按仪表二维码 IP/端口连接",
+                    TRANSPORT_ERYA, false, false, "", 10,
+                    640, 480,
+                    640, 480,
+                    0, 480,
+                    1.000f,
+                    true,
+                    "KOVE", "Kove", "Kove-Erya"
             )
     };
 
@@ -278,20 +355,31 @@ public class DiPlayConfigOptimizer {
 
     public static BikePresetSpec[] getAllPresets(Context ctx) {
         return new BikePresetSpec[]{
-                PRESETS[MODEL_KOVE_450RR],
+                findBuiltInPreset(MODEL_KOVE_450RR),
+                findBuiltInPreset(MODEL_KOVE_450_RALLY),
+                findBuiltInPreset(MODEL_KOVE_800X),
+                findBuiltInPreset(MODEL_KOVE_625X),
+                findBuiltInPreset(MODEL_KOVE_ERYA),
                 loadCustomProfile(ctx).toBikePresetSpec()
         };
     }
 
+    private static BikePresetSpec findBuiltInPreset(int id) {
+        for (BikePresetSpec spec : PRESETS) {
+            if (spec.id == id) return spec;
+        }
+        return PRESETS[0];
+    }
+
     public static BikePresetSpec getPresetSpec(int modelId) {
-        return PRESETS[MODEL_KOVE_450RR];
+        return findBuiltInPreset(modelId);
     }
 
     public static BikePresetSpec getPresetSpec(Context ctx, int modelId) {
         if (modelId == MODEL_CUSTOM) {
             return loadCustomProfile(ctx).toBikePresetSpec();
         }
-        return PRESETS[MODEL_KOVE_450RR];
+        return findBuiltInPreset(modelId);
     }
 
     public static BikePresetSpec getActivePresetSpec(Context ctx) {
@@ -301,14 +389,65 @@ public class DiPlayConfigOptimizer {
     public static int getBikeModelPreset(Context ctx) {
         int val = ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
                 .getInt(KEY_BIKE_MODEL, MODEL_KOVE_450RR);
-        return (val == MODEL_CUSTOM) ? MODEL_CUSTOM : MODEL_KOVE_450RR;
+        if (val == MODEL_CUSTOM) return MODEL_CUSTOM;
+        for (BikePresetSpec spec : PRESETS) {
+            if (spec.id == val) return val;
+        }
+        return MODEL_KOVE_450RR;
     }
 
     public static void setBikeModelPreset(Context ctx, int modelId) {
-        int safeId = (modelId == MODEL_CUSTOM) ? MODEL_CUSTOM : MODEL_KOVE_450RR;
+        int safeId = MODEL_KOVE_450RR;
+        if (modelId == MODEL_CUSTOM) {
+            safeId = MODEL_CUSTOM;
+        } else {
+            for (BikePresetSpec spec : PRESETS) {
+                if (spec.id == modelId) {
+                    safeId = modelId;
+                    break;
+                }
+            }
+        }
         ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
                 .edit()
                 .putInt(KEY_BIKE_MODEL, safeId)
+                .apply();
+    }
+
+    public static String getKoveTargetIp(Context ctx) {
+        if (ctx == null) return "";
+        return ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
+                .getString(KEY_KOVE_TARGET_IP, "");
+    }
+
+    public static void setKoveTargetIp(Context ctx, String ip) {
+        if (ctx == null) return;
+        ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_KOVE_TARGET_IP, ip == null ? "" : ip.trim())
+                .apply();
+    }
+
+    public static int getEryaVideoPort(Context ctx) {
+        if (ctx == null) return 11111;
+        return ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
+                .getInt(KEY_ERYA_VIDEO_PORT, 11111);
+    }
+
+    public static int getEryaControlPort(Context ctx) {
+        if (ctx == null) return 11113;
+        return ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
+                .getInt(KEY_ERYA_CONTROL_PORT, 11113);
+    }
+
+    public static void setEryaPorts(Context ctx, int videoPort, int controlPort) {
+        if (ctx == null) return;
+        int safeV = Math.max(1024, Math.min(65535, videoPort));
+        int safeC = Math.max(1024, Math.min(65535, controlPort));
+        ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(KEY_ERYA_VIDEO_PORT, safeV)
+                .putInt(KEY_ERYA_CONTROL_PORT, safeC)
                 .apply();
     }
 
@@ -330,9 +469,14 @@ public class DiPlayConfigOptimizer {
 
     public static int[] getEffectiveCarLifeCanvasSize(Context ctx) {
         if (ctx == null) return new int[]{1280, 560};
-        if (getBikeModelPreset(ctx) == MODEL_CUSTOM) {
+        int modelId = getBikeModelPreset(ctx);
+        if (modelId == MODEL_CUSTOM) {
             CustomDisplayProfile p = loadCustomProfile(ctx);
             return new int[]{p.canvasWidth, p.canvasHeight};
+        }
+        if (modelId != MODEL_KOVE_450RR) {
+            BikePresetSpec spec = getPresetSpec(ctx, modelId);
+            return new int[]{spec.baseWidth, spec.baseHeight};
         }
         int iconMode = getIconSizeMode(ctx);
         switch (iconMode) {
@@ -418,6 +562,10 @@ public class DiPlayConfigOptimizer {
             scaleTenths = 10;
             scalePercent = 100;
             physicalMm = custom.widthPhysicalMM;
+        } else if (preset.id != MODEL_KOVE_450RR) {
+            scaleTenths = 10;
+            scalePercent = 100;
+            physicalMm = (preset.baseWidth < 800) ? 120 : 140;
         } else {
             switch (iconMode) {
                 case ICON_MODE_XL:
@@ -450,7 +598,7 @@ public class DiPlayConfigOptimizer {
             editor.putInt("display_scale_tenths", scaleTenths);
             editor.putInt("display_scale_percent", scalePercent);
             editor.putInt("display_width_physical_mm", physicalMm);
-            editor.putInt("display_fps", 30);
+            editor.putInt("display_fps", Math.max(15, preset.targetFps));
             editor.putBoolean("hevc_enabled", false);
             editor.putBoolean("hevc_software_decoder_enabled", false);
             editor.putBoolean("direct_video_output", true);

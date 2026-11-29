@@ -9,6 +9,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.SurfaceTexture;
@@ -39,6 +40,7 @@ import com.carplay.siqirelay.carplay.DiPlayConfigOptimizer;
 import com.carplay.siqirelay.input.BluetoothControllerHelper;
 import com.carplay.siqirelay.input.HandlebarKeyBridge;
 import com.carplay.siqirelay.kove.KoveClusterServer;
+import com.carplay.siqirelay.kove.KoveJpegClusterClient;
 import com.carplay.siqirelay.ui.DiPlayStyle;
 import com.shilapi.xcertplay.SiQiRelayBridge;
 
@@ -57,6 +59,8 @@ import java.util.Locale;
  */
 public class MainActivity extends Activity {
     private static final int REQ_RUNTIME_PERMS = 1001;
+    private static final String PREF_ONBOARDING = "motou_onboarding_prefs";
+    private static final String KEY_FIRST_LAUNCH_GUIDE_SHOWN = "first_launch_guide_shown_v1";
 
     private TextView tvHeaderStatus;
     private TextView tvClusterConn;
@@ -95,6 +99,7 @@ public class MainActivity extends Activity {
     private Surface inlinePreviewSurface;
 
     private KoveClusterServer.ClusterStateListener uiClusterListener;
+    private KoveJpegClusterClient.Listener jpegClusterListener;
     private CarLifeLocalReceiver.Listener carLifeListener;
     private HandlebarKeyBridge.OnKeyEventListener handlebarKeyListener;
     private InputManager inputManager;
@@ -208,6 +213,7 @@ public class MainActivity extends Activity {
             startService(sIntent);
         }
         bindService(sIntent, serviceConnection, Context.BIND_AUTO_CREATE);
+        maybeShowFirstLaunchGuide();
     }
 
     @Override
@@ -361,7 +367,7 @@ public class MainActivity extends Activity {
                     Toast.makeText(this, "已停止本机 CarLife 接收", Toast.LENGTH_SHORT).show();
                 } else {
                     bridgeService.startCarLifeReceiver();
-                    Toast.makeText(this, "正在等待本机百度 CarLife+ 接入", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, "已启动本机 CarLife 接收，请在系统自带车联选择 CarLife 接入", Toast.LENGTH_SHORT).show();
                 }
                 updateIphoneUi();
                 return;
@@ -396,9 +402,17 @@ public class MainActivity extends Activity {
                 String pkg = CarLifeLocalReceiver.launchLocalCarLifeApp(this);
                 if (pkg == null) {
                     new AlertDialog.Builder(this)
-                            .setTitle("未检测到百度 CarLife+")
-                            .setMessage("请先安装「百度 CarLife+」（或系统自带「车联助手」），打开后若未自动投屏，返回点击「启动本机 CarLife 接收」即可与本机 7240 端口本地互联。")
-                            .setPositiveButton("确定", null)
+                            .setTitle("请从系统设置进入「自带车联」")
+                            .setMessage(CarLifeLocalReceiver.getBrandCarLinkGuide())
+                            .setPositiveButton("打开系统设置", (dialog, which) -> {
+                                try {
+                                    startActivity(new Intent(Settings.ACTION_SETTINGS));
+                                } catch (Exception e) {
+                                    Toast.makeText(this, "请手动打开手机「设置」搜索 车联 / CarWith / Car+", Toast.LENGTH_LONG).show();
+                                }
+                            })
+                            .setNeutralButton("查看连接说明", (dialog, which) -> showCarLifeGuideDialog())
+                            .setNegativeButton("关闭", null)
                             .show();
                 }
                 return;
@@ -470,6 +484,28 @@ public class MainActivity extends Activity {
     }
 
     private void updateClusterUi() {
+        DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(this);
+        if (preset.transport != DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE) {
+            KoveJpegClusterClient jpegClient = bridgeService != null ? bridgeService.getJpegClusterClient() : null;
+            boolean connected = jpegClient != null && jpegClient.isConnected();
+            long frames = jpegClient != null ? jpegClient.getSentFrames() : 0L;
+            String statusText = jpegClient != null ? jpegClient.getStatusText() : "待连接 " + DiPlayConfigOptimizer.getKoveTargetIp(this);
+            if (connected) {
+                tvClusterConn.setText(preset.title + " 已连接");
+                tvClusterConn.setTextColor(palette.success);
+                tvVideoStreamStatus.setText("推流中");
+                DiPlayStyle.styleChip(tvVideoStreamStatus, palette, palette.success);
+                tvClusterDesc.setText(statusText + " · 已发送 " + frames + " 帧 (" + preset.streamWidth + "×" + preset.streamHeight + ")");
+            } else {
+                tvClusterConn.setText("等待 " + preset.title + " 连接");
+                tvClusterConn.setTextColor(palette.textPrimary);
+                tvVideoStreamStatus.setText("探测中");
+                DiPlayStyle.styleChip(tvVideoStreamStatus, palette, palette.accent);
+                tvClusterDesc.setText(statusText + " · 若仪表已连 Wi-Fi 请确认设置中直连 IP 为 " + DiPlayConfigOptimizer.getKoveTargetIp(this));
+            }
+            return;
+        }
+
         KoveClusterServer srv = bridgeService != null ? bridgeService.getClusterServer() : null;
         boolean ctrlConnected = srv != null && srv.isClusterControlConnected();
         boolean videoActive = srv != null && srv.isVideoStreamingActive();
@@ -485,17 +521,17 @@ public class MainActivity extends Activity {
         if (videoActive) {
             tvVideoStreamStatus.setText("投屏中");
             DiPlayStyle.styleChip(tvVideoStreamStatus, palette, palette.success);
-            tvClusterDesc.setText("已建立无线投屏通道，仪表画面实时同步中");
+            tvClusterDesc.setText("已建立无线投屏通道（" + preset.title + "），仪表画面实时同步中");
         } else if (ctrlConnected) {
             tvVideoStreamStatus.setText("已连接");
             DiPlayStyle.styleChip(tvVideoStreamStatus, palette, palette.accent);
-            tvClusterDesc.setText("已与车机建立互联，可在仪表端打开全屏投屏");
+            tvClusterDesc.setText("已与车机建立互联（" + preset.title + "），可在仪表端打开全屏投屏");
         } else {
             tvVideoStreamStatus.setText("待机");
             DiPlayStyle.styleChip(tvVideoStreamStatus, palette, palette.textSecondary);
             boolean wifiReady = findWifiIpv4Address() != null;
             tvClusterDesc.setText(wifiReady
-                    ? "手机 Wi-Fi 已就绪，请在车机仪表打开投屏互联"
+                    ? "手机 Wi-Fi 已就绪（" + preset.title + "），请在车机仪表打开投屏互联"
                     : "请先开启车辆电源并将手机连入车机 Wi-Fi");
         }
     }
@@ -589,7 +625,7 @@ public class MainActivity extends Activity {
             if (bridgeService != null) {
                 bridgeService.startCarLifeReceiver();
             }
-            Toast.makeText(this, "已启动本机 CarLife 接收，打开百度 CarLife+ 后即可触控投屏", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "已启动本机 CarLife 接收，请在系统自带车联选择 CarLife 接入", Toast.LENGTH_SHORT).show();
         }
         startActivity(new Intent(this, CarLifePreviewActivity.class));
     }
@@ -636,17 +672,25 @@ public class MainActivity extends Activity {
         int[] canvas = DiPlayConfigOptimizer.getEffectiveCarLifeCanvasSize(this);
         DiPlayConfigOptimizer.BikePresetSpec spec = DiPlayConfigOptimizer.getActivePresetSpec(this);
         new AlertDialog.Builder(this)
-                .setTitle("本机 CarLife 与蓝牙选择说明")
+                .setTitle("系统自带车联（CarLife 通道）与蓝牙说明")
                 .setMessage(
-                        "一、纯安卓本机 CarLife 使用步骤：\n" +
-                        "1. 第 1 步在仪表打开投屏，手机连上仪表 Wi-Fi。\n" +
-                        "2. 点「启动本机 CarLife 接收」（摩投按 " + canvas[0] + "×" + canvas[1] + " 协商并推流至仪表 " + spec.streamWidth + "×" + spec.streamHeight + "），再点「打开百度 CarLife+ / 车联」。\n" +
-                        "3. 连通后可直接在首页小屏或「全屏预览 / 触控」里点按、拖动地图、双指缩放，并用下方 主页/返回/语音 快捷操控。\n\n" +
-                        "二、手机设置里 CarLife / CarWith 蓝牙该选谁？\n" +
-                        "• 「仪表蓝牙」通常为纯 BLE（低功耗）数据配对，不带传统车机音频配置文件，大部分系统设置中选不了或连上也只是辅助触发；\n" +
-                        "• 在本模式中，摩投直接在手机本地与 CarLife+ 建立连接，**手机设置里的 CarLife/CarWith 蓝牙继续选你的「头盔耳机蓝牙」即可正常触发并保留耳机听歌/导航！**\n" +
-                        "• 若你的仪表确实带经典蓝牙并导致系统误选仪表音频，请进系统「设置 › 蓝牙 › 仪表名称 › 详情」关闭「媒体音频」与「通话音频」，音频即可稳定留在头盔耳机。")
-                .setPositiveButton("知道了", null)
+                        "⚠️ 切勿安装应用商店新版独立「百度 CarLife+」：\n" +
+                        "新版独立 CarLife+ 会检测车机商业白名单并提示「车机端未认证」自动退出。请改用各手机厂商系统内置的「智能车联」（内部走通用 CarLife 通道，无需白名单认证）！\n\n" +
+                        "一、纯安卓本机 CarLife 通道使用步骤：\n" +
+                        "1. 先在后台彻底划掉「思骑出行 / 凯越官方 App」，再打开仪表投屏并将手机连上仪表热点 Wi-Fi。\n" +
+                        "2. 在摩投点「启动本机 CarLife 接收」（" + canvas[0] + "×" + canvas[1] + " 协商并推流至 " + spec.title + " " + spec.streamWidth + "×" + spec.streamHeight + "）。\n" +
+                        "3. 点击「打开系统自带车联」（或在系统设置搜索 小米 CarWith / OPPO Car+ / vivo Jovi InCar / 荣耀车联）→ 选 CarLife 无线连接本地车机。\n" +
+                        "4. 连通后可直接在首页小屏或「全屏预览 / 触控」里点按、拖动地图，并用下方 主页/返回/语音 快捷操控。\n\n" +
+                        "二、手机设置里车联蓝牙该选谁？\n" +
+                        "• 直接选你的「头盔耳机蓝牙」即可正常触发系统车联并保留耳机听歌/导航（无需也通常无法选中仪表纯 BLE 蓝牙）。\n" +
+                        "• 若仪表带经典蓝牙导致音频误切，进系统「设置 › 蓝牙 › 仪表名称」关闭「媒体音频」与「通话音频」即可。\n\n" +
+                        CarLifeLocalReceiver.getBrandCarLinkGuide())
+                .setPositiveButton("去系统设置", (d, w) -> {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_SETTINGS));
+                    } catch (Exception ignored) {}
+                })
+                .setNegativeButton("知道了", null)
                 .show();
     }
 
@@ -661,7 +705,7 @@ public class MainActivity extends Activity {
             tvAudioRouteChip.setText("音频: 本机蓝牙耳机");
             DiPlayStyle.styleChip(tvAudioRouteChip, palette, palette.accent);
 
-            btnOpenDiplaySetup.setText("打开 CarLife / 车联");
+            btnOpenDiplaySetup.setText("打开系统自带车联");
             btnEnterCarplay.setText("全屏预览 / 触控");
             if (btnCarlifeGuide != null) btnCarlifeGuide.setVisibility(View.VISIBLE);
 
@@ -685,7 +729,7 @@ public class MainActivity extends Activity {
                 if (tvCarlifePreviewPlaceholder != null) {
                     tvCarlifePreviewPlaceholder.setVisibility(hasVideo ? View.GONE : View.VISIBLE);
                     if (!hasVideo) {
-                        tvCarlifePreviewPlaceholder.setText("等待 CarLife 视频首帧…\n如已打开 CarLife+ 请切入地图/媒体页");
+                        tvCarlifePreviewPlaceholder.setText("等待系统自带车联视频首帧…\n请从系统车联进入 CarLife 通道地图/媒体页");
                     }
                 }
                 updateInlinePreviewAspect(cl.getNegotiatedWidth(), cl.getNegotiatedHeight());
@@ -704,7 +748,7 @@ public class MainActivity extends Activity {
                 tvAutoConnectStatus.setText(cl.getStatusText());
                 tvAutoConnectStatus.setTextColor(palette.textSecondary);
             } else if (clRunning) {
-                tvIphoneSession.setText("等待本机 CarLife+ 接入");
+                tvIphoneSession.setText("等待系统自带车联（CarLife 通道）接入");
                 tvIphoneSession.setTextColor(palette.warning);
                 tvAutoConnectStatus.setText(cl.getStatusText());
                 tvAutoConnectStatus.setTextColor(palette.textSecondary);
@@ -832,6 +876,30 @@ public class MainActivity extends Activity {
                 public void onFrameStreamed(long frameCount, long bytesStreamed) {}
             };
             server.addListener(uiClusterListener);
+        }
+
+        KoveJpegClusterClient jpegClient = bridgeService.getJpegClusterClient();
+        if (jpegClient != null) {
+            if (jpegClusterListener != null) {
+                jpegClient.removeListener(jpegClusterListener);
+            }
+            jpegClusterListener = new KoveJpegClusterClient.Listener() {
+                @Override
+                public void onJpegClusterConnected(int width, int height, int fps, String label) {
+                    runOnUiThread(() -> updateClusterUi());
+                }
+
+                @Override
+                public void onJpegClusterDisconnected(String reason) {
+                    runOnUiThread(() -> updateClusterUi());
+                }
+
+                @Override
+                public void onJpegStatusChanged(String status) {
+                    runOnUiThread(() -> updateClusterUi());
+                }
+            };
+            jpegClient.addListener(jpegClusterListener);
         }
 
         CarLifeLocalReceiver cl = bridgeService.getCarLifeReceiver();
@@ -981,6 +1049,9 @@ public class MainActivity extends Activity {
         if (bridgeService != null && bridgeService.getClusterServer() != null && uiClusterListener != null) {
             bridgeService.getClusterServer().removeListener(uiClusterListener);
         }
+        if (bridgeService != null && bridgeService.getJpegClusterClient() != null && jpegClusterListener != null) {
+            bridgeService.getJpegClusterClient().removeListener(jpegClusterListener);
+        }
         if (bridgeService != null && bridgeService.getCarLifeReceiver() != null && carLifeListener != null) {
             bridgeService.getCarLifeReceiver().removeListener(carLifeListener);
         }
@@ -988,5 +1059,51 @@ public class MainActivity extends Activity {
             unbindService(serviceConnection);
             isBound = false;
         }
+    }
+
+    private void maybeShowFirstLaunchGuide() {
+        SharedPreferences prefs = getSharedPreferences(PREF_ONBOARDING, MODE_PRIVATE);
+        if (prefs.getBoolean(KEY_FIRST_LAUNCH_GUIDE_SHOWN, false)) {
+            return;
+        }
+        uiHandler.postDelayed(() -> {
+            if (!isFinishing()) {
+                showFirstLaunchGuideDialog(this, true);
+            }
+        }, 350L);
+    }
+
+    public static void showFirstLaunchGuideDialog(Context context, boolean firstLaunch) {
+        if (context == null) return;
+        SharedPreferences prefs = context.getSharedPreferences(PREF_ONBOARDING, Context.MODE_PRIVATE);
+        AlertDialog.Builder builder = new AlertDialog.Builder(context)
+                .setTitle("摩投 · 首次使用必看说明")
+                .setMessage(
+                        "【重要避坑 · 必看】\n" +
+                        "⚠️ 每次使用「摩投」投屏前，务必在手机后台彻底划掉 / 强行停止「思骑出行」与「凯越官方 App」！\n" +
+                        "原因：官方 App 在后台运行会抢占仪表 17818 / 15457 / 15456 / 8200 / 11111 端口和蓝牙通道，导致无法连接、黑屏或投屏闪断。\n\n" +
+                        "一、车型选择与仪表连接：\n" +
+                        "1. 右上角「设置 › 车型与分辨率预设」选择对应车型：\n" +
+                        "   • 凯越 450RR（默认，已精细适配无黑边）\n" +
+                        "   • 凯越 450 Rally（蓝牙握手，需在仪表长按上键）\n" +
+                        "   • 凯越 800X（600×1024 竖屏思骑）\n" +
+                        "   • 凯越 625X（Yunmo Wi-Fi，默认 192.168.4.1）\n" +
+                        "   • 凯越官方仪表 Erya（11111/11113 直连）\n" +
+                        "2. 打开车辆电源并在仪表进入投屏页，手机连接仪表热点 Wi-Fi。\n\n" +
+                        "二、两种投屏通道怎么用：\n" +
+                        "• 纯安卓（本机 CarLife 通道）：切到「本机 CarLife」→ 点「启动本机 CarLife 接收」→ 打开手机「系统自带车联」（小米 CarWith / OPPO Car+ / vivo Jovi InCar / 荣耀车联），蓝牙继续选你的「头盔耳机蓝牙」。\n" +
+                        "  ❌ 切勿去应用商店下载最新版独立「百度 CarLife+」（会提示「车机端未认证」并自动退出）。\n" +
+                        "• 无线 CarPlay（中继 iPhone）：切到「无线 CarPlay」→ 先点一次「配对 / 选择 iPhone」授权，后续上车连上仪表 Wi-Fi 即可自动后台拉起投屏。\n\n" +
+                        "如需再次查看，可随时在「设置 › 首次使用与连接避坑说明」重新打开。")
+                .setCancelable(!firstLaunch)
+                .setPositiveButton(firstLaunch ? "我已了解（记住不再自动弹出）" : "知道了", (d, w) ->
+                        prefs.edit().putBoolean(KEY_FIRST_LAUNCH_GUIDE_SHOWN, true).apply());
+        if (context instanceof MainActivity && firstLaunch) {
+            builder.setNeutralButton("去选车型 / 设置", (d, w) -> {
+                prefs.edit().putBoolean(KEY_FIRST_LAUNCH_GUIDE_SHOWN, true).apply();
+                context.startActivity(new Intent(context, SettingsActivity.class));
+            });
+        }
+        builder.show();
     }
 }
