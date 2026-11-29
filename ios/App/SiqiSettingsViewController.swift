@@ -405,10 +405,10 @@ final class SiqiSettingsViewController: UIViewController {
         bikePresetMenuButton.setTitle("当前车型：\(d.selectedBikePreset.title)   ›", for: .normal)
         bikeDescLabel.text = d.selectedBikePreset.description
         koveNetworkConfigButton.isHidden = (d.selectedBikePreset.transport == .thinkerRide)
-        koveNetworkConfigButton.setTitle(
-            "625X / Erya 直连 IP 与端口：\(d.koveTargetIP) (\(d.eryaVideoPort)/\(d.eryaControlPort))  ›",
-            for: .normal
-        )
+        let netTitle = d.selectedBikePreset.transport == .easyConn
+            ? "亿联仪表直连 IP（留空或默认则自动发现）：\(d.koveTargetIP == "192.168.4.1" ? "自动发现/网关" : d.koveTargetIP)  ›"
+            : "625X / Erya 直连 IP 与端口：\(d.koveTargetIP) (\(d.eryaVideoPort)/\(d.eryaControlPort))  ›"
+        koveNetworkConfigButton.setTitle(netTitle, for: .normal)
 
         for (idx, btn) in iconButtons.enumerated() {
             btn.apply(variant: .segmented(selected: idx == d.selectedIconPreset.rawValue))
@@ -703,7 +703,7 @@ final class SiqiBikePresetPickerViewController: UIViewController {
         futureCard.stack.spacing = 6
         futureCard.stack.addArrangedSubview(SiqiStyle.makeKicker("后续车型扩展"))
         futureCard.stack.addArrangedSubview(SiqiStyle.makeSecondaryLabel(
-            "内置凯越 450RR、450 Rally、800X（竖屏）、625X（Yunmo）与官方 Erya 预设，并保留「自定义分辨率」用于其他思骑仪表黑屏/拉伸调试。如需手动微调分辨率并导出实测参数，请返回上一页点「手动调节分辨率 / 保存与导出」。",
+            "已区分内置「凯越 450RR（思骑仪表）」与「凯越 450RR（亿联仪表）」，以及 450 Rally、800X（竖屏）、625X（Yunmo）、官方 Erya 与「自定义分辨率」。如需手动微调分辨率并导出实测参数，请返回上一页点「手动调节分辨率 / 保存与导出」。",
             size: 13
         ))
         stack.addArrangedSubview(futureCard)

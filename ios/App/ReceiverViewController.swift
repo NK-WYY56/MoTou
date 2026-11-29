@@ -1,6 +1,7 @@
 import AVFoundation
 import Network
 import NetworkExtension
+import ReplayKit
 import UIKit
 
 /// 摩投 主界面（复刻 Android 摩投 三卡片架构）：
@@ -11,6 +12,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     private static let defaultSiqiPassword = "12345678"
 
     private let receiver = NativeReceiver()
+    private let mirrorReceiver = SiqiMirrorReceiver()
     private let sameDevice = SameDeviceProbe()
     private let controlBrowser = CarPlayControlBrowser()
     private let keepAlive = BackgroundKeepAlive()
@@ -19,6 +21,8 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
 
     private var identity: AccessoryIdentity?
     private var running = false
+    private var mirrorSessionActive = false
+    private var mirrorBroadcastActive = false
     private var waitingForNetwork = false
     private var displayedVideo = false
     private var skippedLocalVideo = false
@@ -47,6 +51,9 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     // Persisted settings (Kove 450RR / Rally / 800X / 625X / Erya + custom resolution tuner)
     var selectedBikePreset: SiqiBikePreset = .kove450RR {
         didSet { UserDefaults.standard.set(selectedBikePreset.rawValue, forKey: "siqiBikePreset") }
+    }
+    var isPhoneMirrorMode: Bool = false {
+        didSet { UserDefaults.standard.set(isPhoneMirrorMode, forKey: "motouPhoneMirrorModeV1") }
     }
     var customDisplayProfile: SiqiCustomDisplayProfile = SiqiCustomDisplayProfile.loadSaved() {
         didSet { customDisplayProfile.save() }
@@ -124,11 +131,16 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     private let connectWiFiButton = SiqiButton(title: "复制密码 12345678 · 连仪表 Wi-Fi", variant: .secondary, fontSize: 13, height: 42)
     private let wifiPresetsButton = SiqiButton(title: "Wi-Fi 预设 · 切换/保存多个热点", variant: .secondary, fontSize: 13, height: 40)
 
-    // Card 2: Self-hosted CarPlay
+    // Card 2: Self-hosted CarPlay / Phone Screen Mirror
+    private let card2KickerLabel = SiqiStyle.makeKicker("2 · 本机 CARPLAY")
+    private let modeCarPlayButton = SiqiButton(title: "本机 CarPlay", variant: .segmented(selected: true), fontSize: 13, height: 38)
+    private let modeMirrorButton = SiqiButton(title: "手机镜像", variant: .segmented(selected: false), fontSize: 13, height: 38)
     private let audioChip = SiqiChipView()
     private let sessionTitleLabel = UILabel()
     private let sessionDescLabel = SiqiStyle.makeSecondaryLabel("", size: 13)
     private let startButton = SiqiButton(title: "启动无线 CarPlay", variant: .primary, fontSize: 15, height: 52)
+    private let mirrorPickerRow = UIView()
+    private let mirrorGuideButton = SiqiButton(title: "手机镜像使用说明（必看）", variant: .secondary, fontSize: 12, height: 36)
     private let fullscreenButton = SiqiButton(title: "全屏预览 / 触控", variant: .secondary, fontSize: 13, height: 44)
     private let refreshFrameButton = SiqiButton(title: "刷新仪表画面", variant: .secondary, fontSize: 13, height: 44)
     private let inlineVideoContainer = UIView()
@@ -235,6 +247,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
            let bike = SiqiBikePreset(rawValue: rawBike) {
             selectedBikePreset = bike
         }
+        isPhoneMirrorMode = d.bool(forKey: "motouPhoneMirrorModeV1")
         if let rawIcon = d.object(forKey: "siqiIconSizePresetV2") as? Int,
            let preset = SiqiIconSizePreset(rawValue: rawIcon) {
             selectedIconPreset = preset
@@ -403,9 +416,21 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         card.stack.spacing = 10
 
         audioChip.addAction(UIAction { [weak self] _ in self?.openSettings() }, for: .touchUpInside)
-        let topRow = UIStackView(arrangedSubviews: [SiqiStyle.makeKicker("2 · 本机 CARPLAY"), UIView(), audioChip])
+        let topRow = UIStackView(arrangedSubviews: [card2KickerLabel, UIView(), audioChip])
         topRow.alignment = .center
         card.stack.addArrangedSubview(topRow)
+
+        modeCarPlayButton.addAction(UIAction { [weak self] _ in
+            self?.switchProjectionSourceMode(toMirror: false)
+        }, for: .touchUpInside)
+        modeMirrorButton.addAction(UIAction { [weak self] _ in
+            self?.switchProjectionSourceMode(toMirror: true)
+        }, for: .touchUpInside)
+        let modeRow = UIStackView(arrangedSubviews: [modeCarPlayButton, modeMirrorButton])
+        modeRow.axis = .horizontal
+        modeRow.distribution = .fillEqually
+        modeRow.spacing = 8
+        card.stack.addArrangedSubview(modeRow)
 
         sessionTitleLabel.font = .systemFont(ofSize: 19, weight: .bold)
         sessionTitleLabel.textColor = SiqiStyle.textPrimary
@@ -415,6 +440,14 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
 
         startButton.addAction(UIAction { [weak self] _ in self?.toggleReceiver() }, for: .touchUpInside)
         card.stack.addArrangedSubview(startButton)
+
+        configureMirrorPickerRow()
+        card.stack.addArrangedSubview(mirrorPickerRow)
+
+        mirrorGuideButton.addAction(UIAction { [weak self] _ in
+            self?.showPhoneMirrorGuide()
+        }, for: .touchUpInside)
+        card.stack.addArrangedSubview(mirrorGuideButton)
 
         fullscreenButton.addAction(UIAction { [weak self] _ in self?.showFullscreen() }, for: .touchUpInside)
         refreshFrameButton.addAction(UIAction { [weak self] _ in self?.forceClusterKeyframe() }, for: .touchUpInside)
@@ -649,6 +682,53 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         }
     }
 
+    private func configureMirrorPickerRow() {
+        mirrorPickerRow.backgroundColor = SiqiStyle.button
+        mirrorPickerRow.layer.cornerRadius = 12
+        mirrorPickerRow.layer.cornerCurve = .continuous
+        mirrorPickerRow.isHidden = true
+
+        let picker = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 46, height: 46))
+        picker.preferredExtension = (Bundle.main.bundleIdentifier ?? "com.nkwyy56.motou") + ".BroadcastUpload"
+        picker.showsMicrophoneButton = false
+        picker.translatesAutoresizingMaskIntoConstraints = false
+
+        let hintTitle = UILabel()
+        hintTitle.text = "点击左侧按钮开始「屏幕直播」"
+        hintTitle.font = .systemFont(ofSize: 14, weight: .bold)
+        hintTitle.textColor = SiqiStyle.textPrimary
+
+        let hintSub = SiqiStyle.makeSecondaryLabel("在弹出菜单选中「摩投镜像」即可把整屏地图/应用投到仪表", size: 11)
+        let textCol = UIStackView(arrangedSubviews: [hintTitle, hintSub])
+        textCol.axis = .vertical
+        textCol.spacing = 2
+
+        let stack = UIStackView(arrangedSubviews: [picker, textCol])
+        stack.axis = .horizontal
+        stack.alignment = .center
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        mirrorPickerRow.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            picker.widthAnchor.constraint(equalToConstant: 46),
+            picker.heightAnchor.constraint(equalToConstant: 46),
+            stack.leadingAnchor.constraint(equalTo: mirrorPickerRow.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: mirrorPickerRow.trailingAnchor, constant: -12),
+            stack.topAnchor.constraint(equalTo: mirrorPickerRow.topAnchor, constant: 8),
+            stack.bottomAnchor.constraint(equalTo: mirrorPickerRow.bottomAnchor, constant: -8)
+        ])
+    }
+
+    private func switchProjectionSourceMode(toMirror: Bool) {
+        guard isPhoneMirrorMode != toMirror else { return }
+        if running || waitingForNetwork {
+            stop(userInitiated: true)
+        }
+        isPhoneMirrorMode = toMirror
+        refreshHeaderAndCarPlayCard()
+    }
+
     private func refreshHeaderAndCarPlayCard() {
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
         let hasBluetooth = outputs.contains { $0.portType == .bluetoothA2DP || $0.portType == .bluetoothHFP || $0.portType == .bluetoothLE }
@@ -656,6 +736,40 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             text: hasBluetooth ? "音频: 蓝牙耳机" : "音频: iPhone 输出",
             color: hasBluetooth ? SiqiStyle.accent : SiqiStyle.warning
         )
+        modeCarPlayButton.apply(variant: .segmented(selected: !isPhoneMirrorMode))
+        modeMirrorButton.apply(variant: .segmented(selected: isPhoneMirrorMode))
+
+        if isPhoneMirrorMode {
+            card2KickerLabel.text = "2 · 手机整屏镜像"
+            mirrorGuideButton.isHidden = false
+            mirrorPickerRow.isHidden = !mirrorSessionActive
+            if mirrorSessionActive {
+                headerStatusChip.apply(text: mirrorBroadcastActive ? "镜像中" : "待直播", color: mirrorBroadcastActive ? SiqiStyle.success : SiqiStyle.warning)
+                sessionTitleLabel.text = mirrorBroadcastActive ? "手机屏幕镜像正在推流到仪表" : "本地镜像接收已开启，请点下方屏幕直播按钮"
+                sessionTitleLabel.textColor = mirrorBroadcastActive ? SiqiStyle.success : SiqiStyle.warning
+                sessionDescLabel.text = mirrorBroadcastActive
+                    ? "当前画面按「\(selectedBikePreset.shortTitle)」实时同步，切回高德/百度地图即可使用。"
+                    : "点击上方系统圆圈按钮，在列表选择「摩投镜像 → 开始直播」即可投送整个手机屏幕。"
+                startButton.isEnabled = true
+                startButton.setTitle("停止手机镜像", for: .normal)
+                startButton.apply(variant: .danger)
+            } else {
+                headerStatusChip.apply(text: "镜像就绪", color: SiqiStyle.success)
+                sessionTitleLabel.text = "手机整屏镜像就绪（高德/任意 App）"
+                sessionTitleLabel.textColor = SiqiStyle.textPrimary
+                sessionDescLabel.text = "连上仪表 Wi-Fi 后点下方按钮，按「\(selectedBikePreset.shortTitle)」把整个 iPhone 屏幕镜像到仪表。"
+                startButton.isEnabled = true
+                startButton.setTitle("开启镜像接收", for: .normal)
+                startButton.apply(variant: .primary)
+            }
+            fullscreenButton.isEnabled = false
+            refreshFrameButton.isEnabled = mirrorSessionActive
+            return
+        }
+
+        card2KickerLabel.text = "2 · 本机 CARPLAY"
+        mirrorGuideButton.isHidden = true
+        mirrorPickerRow.isHidden = true
 
         if identity == nil {
             headerStatusChip.apply(text: "证书缺失", color: SiqiStyle.danger)
@@ -775,6 +889,16 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         if !restartingAutomatically { networkRestartCount = 0 }
         clearStartupHint()
 
+        if isPhoneMirrorMode {
+            guard let address = ReceiverConfiguration.wifiIPv4Address() else {
+                sessionTitleLabel.text = "请先连入仪表 Wi-Fi 热点后再开启镜像"
+                sessionTitleLabel.textColor = SiqiStyle.danger
+                return
+            }
+            startMirrorSession(address: address)
+            return
+        }
+
         guard let identity else {
             refreshHeaderAndCarPlayCard()
             return
@@ -789,6 +913,92 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         resolveSSIDThenStart(address: address, identity: identity)
     }
 
+    private func startMirrorSession(address: String) {
+        guard !running else { return }
+        let plan = selectedBikePreset.resolvePlan(
+            icon: selectedIconPreset,
+            videoMode: .transcode,
+            customProfile: customDisplayProfile
+        )
+        let config = ReceiverConfiguration(
+            name: "摩投",
+            manufacturer: selectedBikePreset.manufacturer,
+            modelName: selectedBikePreset.modelName,
+            address: address,
+            ssid: clusterWiFiSSID,
+            password: "",
+            width: plan.streamWidth,
+            height: plan.streamHeight,
+            maxFPS: 30,
+            videoCodec: .h264,
+            wifiChannel: 36,
+            audioEnabled: false,
+            rightHandDrive: false,
+            deviceID: ReceiverConfiguration.persistentDeviceID(),
+            siqiKoveEnabled: true,
+            siqiKoveVideoMode: .transcode,
+            siqiTransport: selectedBikePreset.transport,
+            thinkerBLEEnabled: selectedBikePreset.usesThinkerBLE,
+            thinkerBLEByteCat: selectedBikePreset.byteCatBLE,
+            koveTargetIP: koveTargetIP,
+            eryaVideoPort: eryaVideoPort,
+            eryaControlPort: eryaControlPort,
+            siqiStreamWidth: plan.streamWidth,
+            siqiStreamHeight: plan.streamHeight,
+            disableSafeAreaSquareCorners: true,
+            safeAreaTopPixels: 0,
+            safeAreaBottomPixels: 0,
+            drawUIOutsideSafeArea: true,
+            viewportTopPixels: selectedBikePreset == .kove450RR ? 0 : plan.viewportTop,
+            viewportHeightPixels: selectedBikePreset == .kove450RR ? plan.streamHeight : plan.viewportHeight,
+            overscanX: 1.0,
+            widthPhysicalMM: plan.widthPhysicalMM,
+            oemIconPNG: nil,
+            oemIconLabel: "KOVE"
+        )
+        liveStreamSize = (plan.streamWidth, plan.streamHeight)
+        if isKeepAliveEnabled { _ = keepAlive.start() }
+        running = true
+        mirrorSessionActive = true
+        mirrorBroadcastActive = false
+        clusterSnapshot = .idle
+        UIApplication.shared.isIdleTimerDisabled = true
+
+        mirrorReceiver.start(
+            configuration: config,
+            onState: { [weak self] msg in
+                self?.log("手机镜像状态：\(msg)")
+            },
+            onSnapshot: { [weak self] snap in
+                guard let self else { return }
+                self.clusterSnapshot = snap
+                self.refreshClusterCard()
+                self.refreshHeaderAndCarPlayCard()
+            },
+            onBroadcastStateChanged: { [weak self] broadcasting in
+                guard let self else { return }
+                self.mirrorBroadcastActive = broadcasting
+                self.refreshHeaderAndCarPlayCard()
+            },
+            onLog: { [weak self] in self?.log($0) }
+        )
+        refreshAllUI()
+    }
+
+    private func showPhoneMirrorGuide() {
+        let alert = UIAlertController(
+            title: "iPhone 手机整屏镜像使用说明",
+            message:
+                "1. 先在 iPhone 后台彻底关闭「思骑出行 / 凯越官方 App」，并连入仪表 Wi-Fi 热点。\n" +
+                "2. 在卡片 2 切换「手机镜像」→ 点「开启镜像接收」→ 点「开始屏幕直播」圆形按钮并选择「摩投镜像」。\n" +
+                "3. 支持把高德地图、百度地图、微信或任意软件画面按仪表宽高比自适应旋转投送至仪表（横屏时可充满仪表）。\n\n" +
+                "⚠️ 自签安装提示：系统「屏幕直播」扩展需要由 SideStore / AltStore / TrollStore 或个人开发者证书直接签名安装才会出现在列表；若通过 LiveContainer 容器内直接打开 `.ipa`，容器模式不向系统注册扩展，仅可使用左侧「本机 CarPlay」。",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "知道了", style: .default))
+        present(alert, animated: true)
+    }
+
     private func scheduleAutoStartCheck(trigger: String) {
         autoStartWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
@@ -800,6 +1010,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
 
     private func maybeAutoStartIfEligible(trigger: String) {
         guard isAutoStartOnWiFiEnabled,
+              !isPhoneMirrorMode,
               !running,
               !waitingForNetwork,
               !manualStopSuppressesAutoStart,
@@ -1077,6 +1288,8 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         waitingForNetwork = false
         clearStartupHint()
         running = false
+        mirrorSessionActive = false
+        mirrorBroadcastActive = false
         handlebar.setSessionActive(false)
         displayedVideo = false
         skippedLocalVideo = false
@@ -1091,6 +1304,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         sameDevice.stop()
         controlBrowser.stop()
         receiver.stop()
+        mirrorReceiver.stop()
         UIApplication.shared.isIdleTimerDisabled = false
         log("无线 CarPlay 已停止")
         refreshAllUI()
@@ -1227,8 +1441,13 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
 
     func forceClusterKeyframe() {
         guard running else { return }
-        receiver.forceSiqiKeyframe()
-        log("已手动刷新思骑仪表关键帧")
+        if mirrorSessionActive {
+            mirrorReceiver.forceKeyframe()
+            log("已手动刷新手机镜像关键帧")
+        } else {
+            receiver.forceSiqiKeyframe()
+            log("已手动刷新思骑仪表关键帧")
+        }
     }
 
     func triggerSimulatedKey(_ action: SiqiKeyAction) {
@@ -1297,15 +1516,16 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             "⚠️ 每次使用「摩投」投屏前，务必在手机后台上滑彻底关闭「思骑出行」与「凯越官方 App」！\n" +
             "原因：官方 App 在后台运行会抢占仪表 17818/15457/15456/8200/11111 端口和蓝牙通信，导致无法连接、黑屏或断连。\n\n" +
             "一、选择对应凯越车型：\n" +
-            "• 凯越 450RR（默认预设，已精调无黑边）\n" +
+            "• 凯越 450RR（思骑仪表）（默认预设，已精调无黑边）\n" +
+            "• 凯越 450RR（亿联仪表）（EasyConn / PXC 自动发现或网关连接）\n" +
             "• 凯越 450 Rally（需开启蓝牙并在仪表长按上键确认）\n" +
             "• 凯越 800X（600×1024 竖屏思骑，需蓝牙握手）\n" +
             "• 凯越 625X（Yunmo Wi-Fi，默认网关 192.168.4.1）\n" +
             "• 凯越官方仪表 Erya（11111/11113 直连）\n\n" +
-            "二、连接使用步骤：\n" +
+            "二、本机 CarPlay 与手机镜像：\n" +
             "1. 车辆通电并在仪表打开投屏页。\n" +
-            "2. 到系统「设置 › 无线局域网」连接仪表热点（默认密码 12345678；可在本页下方保存预设）。\n" +
-            "3. 返回「摩投」点「启动无线 CarPlay」，声音与 Siri 默认直连头盔蓝牙耳机。\n\n" +
+            "2. 到系统「设置 › 无线局域网」连接仪表热点（思骑默认密码 12345678；可在本页保存预设）。\n" +
+            "3. 返回「摩投」选择「本机 CarPlay」或「手机镜像」（支持高德地图/任意 App 整屏同步），声音默认直连头盔蓝牙耳机。\n\n" +
             "三、提示：如需连表期间保持 5G 上网或快捷指令自动拉起，可在「设置」查看「5G 联网与息屏投屏教程」。"
 
         let alert = UIAlertController(title: "摩投 · 首次使用必看说明", message: msg, preferredStyle: .alert)

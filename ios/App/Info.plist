@@ -15,7 +15,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.2.0</string>
+	<string>1.1.0</string>
 	<key>CFBundleVersion</key>
 	<string>3</string>
 	<key>CFBundleURLTypes</key>
@@ -45,6 +45,7 @@
 		<string>_airplay._tcp</string>
 		<string>_tds-carkit._tcp</string>
 		<string>_carplay-ctrl._tcp</string>
+		<string>_EasyConn._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>摩投 需要访问本地网络，以在本机启动无线 CarPlay 并将画面推送至思骑摩托车仪表。</string>

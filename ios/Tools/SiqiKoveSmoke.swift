@@ -84,9 +84,12 @@ private func testPacketLayouts() {
     expect(String(data: naviStart.subdata(in: 6..<(naviStart.count - 1)), encoding: .utf8)?.contains("inside_naviinfo") == true,
            "naviStartPacket missing inside_naviinfo")
 
-    // Verify Kove 450RR synced Android 16:7 resolution, square-corner viewport (y=78, h=484), new Kove models, and custom profile
-    expect(SiqiBikePreset.allCases == [.kove450RR, .kove450Rally, .kove800X, .kove625X, .koveErya, .custom],
-           "expected all 6 Kove + custom presets")
+    // Verify Kove 450RR synced Android 16:7 resolution, square-corner viewport (y=78, h=484), both 450RR variants, new Kove models, and custom profile
+    expect(SiqiBikePreset.allCases == [.kove450RR, .kove450RREasyConn, .kove450Rally, .kove800X, .kove625X, .koveErya, .custom],
+           "expected all 7 Kove + custom presets")
+    expect(SiqiBikePreset.kove450RREasyConn.transport == .easyConn
+           && SiqiBikePreset.kove450RREasyConn.streamWidth == 1280 && SiqiBikePreset.kove450RREasyConn.streamHeight == 640,
+           "450RR EasyConn preset mismatch")
     expect(SiqiBikePreset.kove450Rally.usesThinkerBLE && SiqiBikePreset.kove450Rally.byteCatBLE,
            "450 Rally must enable ThinkerBLE with byteCat")
     expect(SiqiBikePreset.kove800X.usesThinkerBLE && !SiqiBikePreset.kove800X.byteCatBLE
@@ -185,6 +188,48 @@ private func testPacketLayouts() {
     expect(asm.append(streamRaw.prefix(20)).isEmpty, "partial json should buffer")
     let completed = asm.append(streamRaw.dropFirst(20))
     expect(completed.count == 2, "json assembler failed to emit 2 objects")
+
+    // Verify SiqiMirrorWire round-trip
+    let sampleAnnexB = Data([0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21])
+    let mirrorEncoded = SiqiMirrorWire.encodeFrame(annexB: sampleAnnexB, isKeyframe: true, orientation: 6)
+    var mOff = 0
+    let mirrorDecoded = try! SiqiMirrorWire.readFrame { n in
+        let slice = mirrorEncoded.subdata(in: mOff..<(mOff + n)); mOff += n; return slice
+    }
+    expect(mirrorDecoded.isKeyframe && mirrorDecoded.orientation == 6 && mirrorDecoded.annexB == sampleAnnexB,
+           "mirror wire roundtrip mismatch")
+
+    // Verify KoveEasyConnProtocol round-trip
+    let probePayload = Data("{\"status\":true}".utf8)
+    let ecWire = try! KoveEasyConnProtocol.control(KoveEasyConnProtocol.cmdProbeAck, identifier: 42, payload: probePayload)
+    var ecOff = 0
+    let ecCtrl = try! KoveEasyConnProtocol.readControl { n in
+        let slice = ecWire.subdata(in: ecOff..<(ecOff + n)); ecOff += n; return slice
+    }
+    expect(ecCtrl.command == KoveEasyConnProtocol.cmdProbeAck && ecCtrl.identifier == 42 && ecCtrl.payload == probePayload,
+           "easyConn control roundtrip mismatch")
+
+    let auxWire = try! KoveEasyConnProtocol.auxiliary(KoveEasyConnProtocol.auxDataStart, token: 9, payload: Data([1, 2]))
+    var auxOff = 0
+    let auxDec = try! KoveEasyConnProtocol.readAuxiliary { n in
+        let slice = auxWire.subdata(in: auxOff..<(auxOff + n)); auxOff += n; return slice
+    }
+    expect(auxDec.command == KoveEasyConnProtocol.auxDataStart && auxDec.token == 9 && auxDec.payload == Data([1, 2]),
+           "easyConn aux roundtrip mismatch")
+
+    var capBody = Data(count: 30)
+    capBody[0] = 0x20; capBody[1] = 0x03 // 800
+    capBody[2] = 0x82; capBody[3] = 0x01 // 386 -> defaults to 25 FPS when fps==0
+    capBody[29] = 1
+    let capCfg = try! KoveEasyConnProtocol.CaptureConfiguration.parse(capBody)
+    expect(capCfg.width == 800 && capCfg.height == 386 && capCfg.fps == 25 && capCfg.encoder == 2 && capCfg.extensionFlag == 1,
+           "easyConn capture config mismatch")
+    capBody[2] = 0x81 // odd 385 -> aligns even to 386, defaults to 30 FPS
+    let oddCapCfg = try! KoveEasyConnProtocol.CaptureConfiguration.parse(capBody)
+    expect(oddCapCfg.height == 386 && oddCapCfg.fps == 30, "easyConn odd height align mismatch")
+    let h264Wire = try! KoveEasyConnProtocol.h264Packet(sampleAnnexB)
+    expect(h264Wire.count == 4 + sampleAnnexB.count && KoveEasyConnProtocol.u32LE(h264Wire, 0) == UInt32(sampleAnnexB.count),
+           "easyConn h264 packet mismatch")
 }
 
 private func testServerLoopback() throws {

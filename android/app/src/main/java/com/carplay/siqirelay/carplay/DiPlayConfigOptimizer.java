@@ -34,14 +34,16 @@ public class DiPlayConfigOptimizer {
     private static final String KEY_ERYA_VIDEO_PORT = "kove_erya_video_port";
     private static final String KEY_ERYA_CONTROL_PORT = "kove_erya_control_port";
 
-    // Projection source modes (keeps wireless CarPlay relay default, adds local CarLife mode)
+    // Projection source modes (keeps wireless CarPlay relay default, adds local CarLife & phone screen mirror)
     public static final int SOURCE_MODE_CARPLAY = 0;
     public static final int SOURCE_MODE_CARLIFE = 1;
+    public static final int SOURCE_MODE_MIRROR = 2;
 
     // Bike cluster transport protocols
     public static final int TRANSPORT_THINKERRIDE = 0;
     public static final int TRANSPORT_YUNMO = 1;
     public static final int TRANSPORT_ERYA = 2;
+    public static final int TRANSPORT_EASYCONN = 3;
 
     // Bike cluster model presets (synced with CarWithin Kove vehicle support)
     public static final int MODEL_KOVE_450RR = 0;
@@ -50,6 +52,7 @@ public class DiPlayConfigOptimizer {
     public static final int MODEL_KOVE_800X = 3;
     public static final int MODEL_KOVE_625X = 4;
     public static final int MODEL_KOVE_ERYA = 5;
+    public static final int MODEL_KOVE_450RR_EASYCONN = 6;
 
     // Icon size presets (on 450RR 2560x1120 base: 1024x448 / 1280x560 / 1536x672, all 16px-aligned)
     public static final int ICON_MODE_XL = 0;       // 40%, 100mm -> Largest icons & lowest latency
@@ -256,8 +259,8 @@ public class DiPlayConfigOptimizer {
     private static final BikePresetSpec[] PRESETS = new BikePresetSpec[]{
             new BikePresetSpec(
                     MODEL_KOVE_450RR,
-                    "凯越 450RR",
-                    "直角无圆角黑边 · 四边等距留白 · 1:1 图标比例矫正",
+                    "凯越 450RR（思骑仪表）",
+                    "思骑 H.264 · 直角无圆角黑边 · 四边等距留白 · 1:1 图标比例矫正",
                     TRANSPORT_THINKERRIDE, false, false, "", 30,
                     1280, 640,
                     2560, 1120,
@@ -265,6 +268,18 @@ public class DiPlayConfigOptimizer {
                     1.000f,
                     true,
                     "KOVE", "Kove", "Kove-450RR-CarPlay"
+            ),
+            new BikePresetSpec(
+                    MODEL_KOVE_450RR_EASYCONN,
+                    "凯越 450RR（亿联仪表）",
+                    "亿联 / EasyConn (PXC) H.264 投屏 · 自动发现 _EasyConn._tcp 或网关 10930 探测",
+                    TRANSPORT_EASYCONN, false, false, "", 30,
+                    1280, 640,
+                    1280, 640,
+                    0, 640,
+                    1.000f,
+                    true,
+                    "KOVE", "Kove", "Kove-450RR-EasyConn"
             ),
             new BikePresetSpec(
                     MODEL_KOVE_450_RALLY,
@@ -455,12 +470,17 @@ public class DiPlayConfigOptimizer {
         if (ctx == null) return SOURCE_MODE_CARPLAY;
         int val = ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
                 .getInt(KEY_SOURCE_MODE, SOURCE_MODE_CARPLAY);
-        return (val == SOURCE_MODE_CARLIFE) ? SOURCE_MODE_CARLIFE : SOURCE_MODE_CARPLAY;
+        if (val == SOURCE_MODE_CARLIFE || val == SOURCE_MODE_MIRROR) {
+            return val;
+        }
+        return SOURCE_MODE_CARPLAY;
     }
 
     public static void setProjectionSourceMode(Context ctx, int mode) {
         if (ctx == null) return;
-        int safe = (mode == SOURCE_MODE_CARLIFE) ? SOURCE_MODE_CARLIFE : SOURCE_MODE_CARPLAY;
+        int safe = (mode == SOURCE_MODE_CARLIFE || mode == SOURCE_MODE_MIRROR)
+                ? mode
+                : SOURCE_MODE_CARPLAY;
         ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
                 .edit()
                 .putInt(KEY_SOURCE_MODE, safe)

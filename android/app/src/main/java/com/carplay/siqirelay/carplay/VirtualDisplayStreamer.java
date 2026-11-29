@@ -32,6 +32,7 @@ import android.widget.TextView;
 
 import com.carplay.siqirelay.carlife.CarLifeLocalReceiver;
 import com.carplay.siqirelay.kove.KoveClusterServer;
+import com.carplay.siqirelay.kove.KoveEasyConnServer;
 import com.carplay.siqirelay.kove.KoveJpegClusterClient;
 import com.shilapi.xcertplay.SiQiRelayBridge;
 
@@ -57,6 +58,7 @@ public class VirtualDisplayStreamer implements KoveClusterServer.VideoControlCal
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile CarLifeLocalReceiver carLifeReceiver;
     private volatile KoveJpegClusterClient jpegClusterClient;
+    private volatile KoveEasyConnServer easyConnServer;
 
     private volatile boolean isEnabled = false;
     private volatile int sessionGen = 0;
@@ -93,11 +95,61 @@ public class VirtualDisplayStreamer implements KoveClusterServer.VideoControlCal
         }
     }
 
+    public void setEasyConnServer(KoveEasyConnServer server) {
+        if (this.easyConnServer != null) {
+            this.easyConnServer.removeListener(easyConnListener);
+        }
+        this.easyConnServer = server;
+        if (server != null) {
+            server.addListener(easyConnListener);
+            if (isEnabled && server.isConnected()) {
+                final int gen = ++sessionGen;
+                mainHandler.post(() -> startVirtualScreenOnMain(gen));
+            }
+        }
+    }
+
+    private final KoveEasyConnServer.Listener easyConnListener = new KoveEasyConnServer.Listener() {
+        @Override
+        public void onEasyConnConnected(int width, int height, int fps, String label) {
+            DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(context);
+            if (preset.transport != DiPlayConfigOptimizer.TRANSPORT_EASYCONN || !isEnabled) {
+                return;
+            }
+            final int gen = ++sessionGen;
+            Log.i(TAG, "EasyConn connected (" + label + " " + width + "x" + height + "@" + fps + ") -> starting VirtualDisplay gen=" + gen);
+            mainHandler.post(() -> startVirtualScreenOnMain(gen));
+        }
+
+        @Override
+        public void onEasyConnDisconnected(String reason) {
+            DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(context);
+            if (preset.transport != DiPlayConfigOptimizer.TRANSPORT_EASYCONN) {
+                return;
+            }
+            final int gen = ++sessionGen;
+            mainHandler.post(() -> teardownIfCurrentGen(gen));
+        }
+
+        @Override
+        public void onEasyConnNeedKeyframe() {
+            onCongestionNeedKeyframe();
+        }
+
+        @Override
+        public void onEasyConnStatus(String status) {}
+    };
+
+    private boolean isJpegTransport(DiPlayConfigOptimizer.BikePresetSpec preset) {
+        return preset.transport == DiPlayConfigOptimizer.TRANSPORT_YUNMO
+                || preset.transport == DiPlayConfigOptimizer.TRANSPORT_ERYA;
+    }
+
     private final KoveJpegClusterClient.Listener jpegClientListener = new KoveJpegClusterClient.Listener() {
         @Override
         public void onJpegClusterConnected(int width, int height, int fps, String label) {
             DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(context);
-            if (preset.transport == DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE || !isEnabled) {
+            if (!isJpegTransport(preset) || !isEnabled) {
                 return;
             }
             final int gen = ++sessionGen;
@@ -108,7 +160,7 @@ public class VirtualDisplayStreamer implements KoveClusterServer.VideoControlCal
         @Override
         public void onJpegClusterDisconnected(String reason) {
             DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(context);
-            if (preset.transport == DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE) {
+            if (!isJpegTransport(preset)) {
                 return;
             }
             final int gen = ++sessionGen;
@@ -207,7 +259,7 @@ public class VirtualDisplayStreamer implements KoveClusterServer.VideoControlCal
             if (clusterServer != null) {
                 clusterServer.setVideoOutputSize(preset.streamWidth, preset.streamHeight);
             }
-            boolean wantJpeg = preset.transport != DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE;
+            boolean wantJpeg = isJpegTransport(preset);
             if (virtualDisplay != null && (preset.streamWidth != activeStreamWidth
                     || preset.streamHeight != activeStreamHeight
                     || wantJpeg != activeJpegMode)) {
@@ -276,12 +328,15 @@ public class VirtualDisplayStreamer implements KoveClusterServer.VideoControlCal
 
         try {
             DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(context);
-            boolean useJpeg = preset.transport != DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE
-                    && jpegClusterClient != null;
+            boolean useJpeg = isJpegTransport(preset) && jpegClusterClient != null;
+            boolean useEasyConn = preset.transport == DiPlayConfigOptimizer.TRANSPORT_EASYCONN && easyConnServer != null;
             activeJpegMode = useJpeg;
             if (useJpeg && jpegClusterClient.getNegotiatedWidth() > 0 && jpegClusterClient.getNegotiatedHeight() > 0) {
                 activeStreamWidth = jpegClusterClient.getNegotiatedWidth();
                 activeStreamHeight = jpegClusterClient.getNegotiatedHeight();
+            } else if (useEasyConn && easyConnServer.getNegotiatedWidth() > 0 && easyConnServer.getNegotiatedHeight() > 0) {
+                activeStreamWidth = easyConnServer.getNegotiatedWidth();
+                activeStreamHeight = easyConnServer.getNegotiatedHeight();
             } else {
                 activeStreamWidth = preset.streamWidth;
                 activeStreamHeight = preset.streamHeight;
@@ -291,9 +346,11 @@ public class VirtualDisplayStreamer implements KoveClusterServer.VideoControlCal
             }
             android.view.Surface encoderSurface;
             if (useJpeg) {
+                virtualPipeline.setCustomSink(null);
                 encoderSurface = startJpegCaptureSurface(activeStreamWidth, activeStreamHeight,
                         jpegClusterClient.getTargetFps() > 0 ? jpegClusterClient.getTargetFps() : 10);
             } else {
+                virtualPipeline.setCustomSink(useEasyConn ? easyConnServer::enqueueH264Frame : null);
                 encoderSurface = virtualPipeline.start(activeStreamWidth, activeStreamHeight);
             }
             DisplayManager dm = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);

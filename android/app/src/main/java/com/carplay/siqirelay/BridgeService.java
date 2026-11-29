@@ -26,11 +26,13 @@ import com.carplay.siqirelay.carplay.CarPlayDongleManager;
 import com.carplay.siqirelay.carplay.CarPlayVirtualPipeline;
 import com.carplay.siqirelay.carplay.DiPlayBridge;
 import com.carplay.siqirelay.carplay.DiPlayConfigOptimizer;
+import com.carplay.siqirelay.carplay.PhoneScreenMirrorStreamer;
 import com.carplay.siqirelay.carplay.ScreenStreamer;
 import com.carplay.siqirelay.carplay.VirtualDisplayStreamer;
 import com.carplay.siqirelay.input.HandlebarKeyBridge;
 import com.carplay.siqirelay.kove.KoveBleScanner;
 import com.carplay.siqirelay.kove.KoveClusterServer;
+import com.carplay.siqirelay.kove.KoveEasyConnServer;
 import com.carplay.siqirelay.kove.KoveJpegClusterClient;
 import com.shilapi.xcertplay.SiQiRelayBridge;
 
@@ -60,11 +62,13 @@ public class BridgeService extends Service {
 
     private KoveClusterServer clusterServer;
     private KoveJpegClusterClient jpegClusterClient;
+    private KoveEasyConnServer easyConnServer;
     private KoveBleScanner bleScanner;
     private CarPlayDongleManager dongleManager;
     private CarLifeLocalReceiver carLifeReceiver;
     private DiPlayBridge diPlayBridge;
     private VirtualDisplayStreamer virtualDisplayStreamer;
+    private PhoneScreenMirrorStreamer phoneMirrorStreamer;
     private ScreenStreamer screenStreamer;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
@@ -84,6 +88,10 @@ public class BridgeService extends Service {
         return jpegClusterClient;
     }
 
+    public KoveEasyConnServer getEasyConnServer() {
+        return easyConnServer;
+    }
+
     public CarPlayDongleManager getDongleManager() {
         return dongleManager;
     }
@@ -92,14 +100,29 @@ public class BridgeService extends Service {
         return carLifeReceiver;
     }
 
+    public PhoneScreenMirrorStreamer getPhoneMirrorStreamer() {
+        return phoneMirrorStreamer;
+    }
+
     public synchronized void setProjectionSourceMode(int mode) {
         DiPlayConfigOptimizer.setProjectionSourceMode(this, mode);
-        if (mode == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
+        if (mode != DiPlayConfigOptimizer.SOURCE_MODE_MIRROR) {
+            stopPhoneMirror();
+        }
+        if (mode == DiPlayConfigOptimizer.SOURCE_MODE_MIRROR) {
+            if (SiQiRelayBridge.hasSession()) {
+                SiQiRelayBridge.stopCarPlaySession(this, null);
+            }
+            if (carLifeReceiver != null) {
+                carLifeReceiver.stop();
+            }
+        } else if (mode == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
             if (SiQiRelayBridge.hasSession()) {
                 SiQiRelayBridge.stopCarPlaySession(this, null);
             }
             boolean clusterActive = (clusterServer != null && clusterServer.isAnyClusterActive())
-                    || (jpegClusterClient != null && jpegClusterClient.isConnected());
+                    || (jpegClusterClient != null && jpegClusterClient.isConnected())
+                    || (easyConnServer != null && easyConnServer.isConnected());
             if (clusterActive && carLifeReceiver != null) {
                 carLifeReceiver.start();
             }
@@ -110,6 +133,40 @@ public class BridgeService extends Service {
         }
         if (virtualDisplayStreamer != null) {
             virtualDisplayStreamer.notifySourceModeChanged();
+        }
+    }
+
+    public synchronized void startPhoneMirror(int resultCode, Intent data) {
+        if (phoneMirrorStreamer == null) return;
+        DiPlayConfigOptimizer.setProjectionSourceMode(this, DiPlayConfigOptimizer.SOURCE_MODE_MIRROR);
+        if (SiQiRelayBridge.hasSession()) {
+            SiQiRelayBridge.stopCarPlaySession(this, null);
+        }
+        if (carLifeReceiver != null) {
+            carLifeReceiver.stop();
+        }
+        if (virtualDisplayStreamer != null) {
+            virtualDisplayStreamer.stop();
+        }
+        startForegroundForMediaProjection();
+        phoneMirrorStreamer.start(resultCode, data);
+        if (clusterServer != null && phoneMirrorStreamer.isMirroring()) {
+            clusterServer.setVideoControlCallback(phoneMirrorStreamer);
+        }
+        updateNotification("摩投 · 手机镜像推流中");
+    }
+
+    public synchronized void stopPhoneMirror() {
+        boolean wasMirroring = phoneMirrorStreamer != null && phoneMirrorStreamer.isMirroring();
+        if (phoneMirrorStreamer != null) {
+            phoneMirrorStreamer.stop();
+        }
+        if (wasMirroring) {
+            startForegroundSafely();
+            if (virtualDisplayStreamer != null) {
+                virtualDisplayStreamer.start();
+            }
+            updateNotification("摩投 服务运行中");
         }
     }
 
@@ -158,7 +215,9 @@ public class BridgeService extends Service {
 
     public void notifyBorderPresetUpdated() {
         refreshActiveTransport();
-        if (virtualDisplayStreamer != null) {
+        if (phoneMirrorStreamer != null && phoneMirrorStreamer.isMirroring()) {
+            phoneMirrorStreamer.updateResolutionIfRunning();
+        } else if (virtualDisplayStreamer != null) {
             virtualDisplayStreamer.updateBorderLayout();
         }
     }
@@ -168,11 +227,21 @@ public class BridgeService extends Service {
         if (clusterServer != null) {
             clusterServer.setVideoOutputSize(preset.streamWidth, preset.streamHeight);
         }
+        boolean wantJpeg = preset.transport == DiPlayConfigOptimizer.TRANSPORT_YUNMO
+                || preset.transport == DiPlayConfigOptimizer.TRANSPORT_ERYA;
+        boolean wantEasyConn = preset.transport == DiPlayConfigOptimizer.TRANSPORT_EASYCONN;
         if (jpegClusterClient != null) {
-            if (preset.transport == DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE) {
-                jpegClusterClient.stop();
-            } else {
+            if (wantJpeg) {
                 jpegClusterClient.start(preset);
+            } else {
+                jpegClusterClient.stop();
+            }
+        }
+        if (easyConnServer != null) {
+            if (wantEasyConn) {
+                easyConnServer.start();
+            } else {
+                easyConnServer.stop();
             }
         }
     }
@@ -240,11 +309,12 @@ public class BridgeService extends Service {
             @Override
             public void onClusterConnected(String clientIp) {
                 if (bleScanner != null) bleScanner.pauseScan();
-                if (DiPlayConfigOptimizer.getProjectionSourceMode(BridgeService.this) == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
+                int srcMode = DiPlayConfigOptimizer.getProjectionSourceMode(BridgeService.this);
+                if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
                     if (carLifeReceiver != null && !carLifeReceiver.isRunning()) {
                         carLifeReceiver.start();
                     }
-                } else {
+                } else if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARPLAY) {
                     autoConnect.onClusterConnected(clientIp);
                 }
             }
@@ -260,11 +330,12 @@ public class BridgeService extends Service {
             @Override
             public void onVideoStreamActive() {
                 if (bleScanner != null) bleScanner.pauseScan();
-                if (DiPlayConfigOptimizer.getProjectionSourceMode(BridgeService.this) == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
+                int srcMode = DiPlayConfigOptimizer.getProjectionSourceMode(BridgeService.this);
+                if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
                     if (carLifeReceiver != null && !carLifeReceiver.isRunning()) {
                         carLifeReceiver.start();
                     }
-                } else {
+                } else if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARPLAY) {
                     autoConnect.onClusterConnected(null);
                 }
             }
@@ -327,11 +398,12 @@ public class BridgeService extends Service {
                 @Override
                 public void onJpegClusterConnected(int width, int height, int fps, String label) {
                     if (bleScanner != null) bleScanner.pauseScan();
-                    if (DiPlayConfigOptimizer.getProjectionSourceMode(BridgeService.this) == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
+                    int srcMode = DiPlayConfigOptimizer.getProjectionSourceMode(BridgeService.this);
+                    if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
                         if (carLifeReceiver != null && !carLifeReceiver.isRunning()) {
                             carLifeReceiver.start();
                         }
-                    } else {
+                    } else if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARPLAY) {
                         autoConnect.onClusterConnected(DiPlayConfigOptimizer.getKoveTargetIp(BridgeService.this));
                     }
                 }
@@ -346,9 +418,39 @@ public class BridgeService extends Service {
                 @Override
                 public void onJpegStatusChanged(String status) {}
             });
+            easyConnServer = new KoveEasyConnServer(this);
+            easyConnServer.addListener(new KoveEasyConnServer.Listener() {
+                @Override
+                public void onEasyConnConnected(int width, int height, int fps, String label) {
+                    if (bleScanner != null) bleScanner.pauseScan();
+                    int srcMode = DiPlayConfigOptimizer.getProjectionSourceMode(BridgeService.this);
+                    if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
+                        if (carLifeReceiver != null && !carLifeReceiver.isRunning()) {
+                            carLifeReceiver.start();
+                        }
+                    } else if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARPLAY) {
+                        autoConnect.onClusterConnected(DiPlayConfigOptimizer.getKoveTargetIp(BridgeService.this));
+                    }
+                }
+
+                @Override
+                public void onEasyConnDisconnected(String reason) {
+                    if (clusterServer == null || !clusterServer.isAnyClusterActive()) {
+                        autoConnect.onClusterDisconnected();
+                    }
+                }
+
+                @Override
+                public void onEasyConnNeedKeyframe() {}
+
+                @Override
+                public void onEasyConnStatus(String status) {}
+            });
             virtualDisplayStreamer = new VirtualDisplayStreamer(this, clusterServer);
             virtualDisplayStreamer.setCarLifeReceiver(carLifeReceiver);
             virtualDisplayStreamer.setJpegClusterClient(jpegClusterClient);
+            virtualDisplayStreamer.setEasyConnServer(easyConnServer);
+            phoneMirrorStreamer = new PhoneScreenMirrorStreamer(this, clusterServer, jpegClusterClient, easyConnServer);
             screenStreamer = new ScreenStreamer(this, clusterServer);
             virtualDisplayStreamer.start();
             refreshActiveTransport();
@@ -358,6 +460,22 @@ public class BridgeService extends Service {
         }
 
         Log.i(TAG, ">>> CarPlay SiQi Bridge Service fully operational.");
+    }
+
+    private void startForegroundForMediaProjection() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                        | ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                        | ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+                startForeground(NOTIF_ID, buildNotification("摩投 · 手机镜像运行中"), type);
+            } else {
+                startForeground(NOTIF_ID, buildNotification("摩投 · 手机镜像运行中"));
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "startForegroundForMediaProjection notice: " + e.getMessage());
+            startForegroundSafely();
+        }
     }
 
     private void startForegroundSafely() {
@@ -457,10 +575,12 @@ public class BridgeService extends Service {
         if (diPlayBridge != null) diPlayBridge.stop();
         if (carLifeReceiver != null) carLifeReceiver.stop();
         if (virtualDisplayStreamer != null) virtualDisplayStreamer.stop();
+        if (phoneMirrorStreamer != null) phoneMirrorStreamer.stop();
         if (screenStreamer != null) screenStreamer.stop();
         if (dongleManager != null) dongleManager.stop();
         if (bleScanner != null) bleScanner.stop();
         if (jpegClusterClient != null) jpegClusterClient.stop();
+        if (easyConnServer != null) easyConnServer.stop();
         if (clusterServer != null) clusterServer.stop();
     }
 }

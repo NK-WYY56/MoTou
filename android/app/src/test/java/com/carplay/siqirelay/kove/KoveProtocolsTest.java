@@ -90,4 +90,47 @@ public class KoveProtocolsTest {
         List<String> secondHalf = asm.append(Arrays.copyOfRange(raw, 20, raw.length));
         assertEquals(2, secondHalf.size());
     }
+
+    @Test
+    public void easyConnProtocolAndRsaSignRoundTrip() throws Exception {
+        byte[] payload = "{\"status\":true}".getBytes(StandardCharsets.UTF_8);
+        byte[] packet = KoveEasyConnProtocol.control(KoveEasyConnProtocol.CMD_PROBE_ACK, 42, payload);
+        KoveEasyConnProtocol.ControlFrame decoded = KoveEasyConnProtocol.readControl(new ByteArrayInputStream(packet));
+        assertEquals(KoveEasyConnProtocol.CMD_PROBE_ACK, decoded.command);
+        assertEquals(42, decoded.identifier);
+        assertEquals("{\"status\":true}", KoveEasyConnProtocol.trimNullJson(decoded.payload));
+
+        byte[] aux = KoveEasyConnProtocol.auxiliary(KoveEasyConnProtocol.AUX_DATA_START, 7, new byte[]{1, 2, 3});
+        KoveEasyConnProtocol.AuxFrame auxDecoded = KoveEasyConnProtocol.readAuxiliary(new ByteArrayInputStream(aux));
+        assertEquals(KoveEasyConnProtocol.AUX_DATA_START, auxDecoded.command);
+        assertEquals(7, auxDecoded.token);
+        assertArrayEquals(new byte[]{1, 2, 3}, auxDecoded.payload);
+
+        // Capture configuration with odd height -> aligns to even, 800x386 defaults to 25 FPS when fps==0
+        byte[] capBody = new byte[30];
+        KoveEasyConnProtocol.writeLE16(800, capBody, 0);
+        KoveEasyConnProtocol.writeLE16(385, capBody, 2);
+        KoveEasyConnProtocol.writeLE32(0, capBody, 4);
+        KoveEasyConnProtocol.writeLE32(0, capBody, 8);
+        capBody[29] = 1;
+        KoveEasyConnProtocol.CaptureConfig cfg = KoveEasyConnProtocol.parseCaptureConfiguration(capBody);
+        assertEquals(800, cfg.width);
+        assertEquals(386, cfg.height);
+        assertEquals(30, cfg.fps);
+        assertEquals(2L, cfg.encoder);
+        assertEquals(1, cfg.extensionFlag);
+
+        byte[] annexB = new byte[]{0, 0, 0, 1, 0x65, 0x11, 0x22};
+        byte[] h264 = KoveEasyConnProtocol.h264Packet(annexB);
+        assertEquals(4 + annexB.length, h264.length);
+        assertEquals(annexB.length, (int) KoveEasyConnProtocol.u32LE(h264, 0));
+
+        KoveEasyConnProtocol.EasyConnIdentity id = KoveEasyConnProtocol.EasyConnIdentity.generate();
+        assertTrue(id.publicKeyDer().length > 200);
+        byte[] sig = id.signRawHuid("HUID-450RR-TEST");
+        javax.crypto.Cipher verifier = javax.crypto.Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        verifier.init(javax.crypto.Cipher.DECRYPT_MODE, id.publicKey);
+        byte[] decrypted = verifier.doFinal(sig);
+        assertEquals("HUID-450RR-TEST", new String(decrypted, StandardCharsets.UTF_8));
+    }
 }

@@ -1,6 +1,7 @@
 import Accelerate
 import CoreImage
 import Foundation
+import ImageIO
 import VideoToolbox
 
 /// 思骑 / 凯越 450RR 仪表投屏输出：
@@ -22,6 +23,7 @@ final class SiqiKoveOutput {
         viewportTop: Int = 78,
         viewportHeight: Int = 484,
         overscanX: Double = 1.0,
+        aspectFit: Bool = false,
         thinkerBLEEnabled: Bool = false,
         thinkerBLEByteCat: Bool = false,
         onState: @escaping (String) -> Void,
@@ -38,6 +40,7 @@ final class SiqiKoveOutput {
             viewportTop: viewportTop,
             viewportHeight: viewportHeight,
             overscanX: overscanX,
+            aspectFit: aspectFit,
             thinkerBLEEnabled: thinkerBLEEnabled,
             thinkerBLEByteCat: thinkerBLEByteCat,
             onState: onState,
@@ -49,9 +52,9 @@ final class SiqiKoveOutput {
         next.start()
     }
 
-    func append(_ data: Data, codec: VideoCodec, keyframe: Bool) {
+    func append(_ data: Data, codec: VideoCodec, keyframe: Bool, orientation: CGImagePropertyOrientation = .up) {
         guard codec == .h264 else { return }
-        session?.append(data, keyframe: keyframe)
+        session?.append(data, keyframe: keyframe, orientation: orientation)
     }
 
     func forceKeyframe() {
@@ -73,6 +76,7 @@ final class SiqiKoveOutput {
         let viewportTop: Int
         let viewportHeight: Int
         let overscanX: Double
+        let aspectFit: Bool
         let thinkerBLEEnabled: Bool
         let thinkerBLEByteCat: Bool
         let onState: (String) -> Void
@@ -99,6 +103,8 @@ final class SiqiKoveOutput {
         private var passthroughParameters = VideoParameterSets(codec: .h264)
         private var waitingForIDR = true
         private var latest: CVPixelBuffer?
+        private var latestOrientation: CGImagePropertyOrientation = .up
+        private var pendingOrientation: CGImagePropertyOrientation = .up
         private var fresh = false
         private lazy var compositor = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
         private var lastKeyframe = -Double.infinity
@@ -112,6 +118,7 @@ final class SiqiKoveOutput {
             viewportTop: Int,
             viewportHeight: Int,
             overscanX: Double,
+            aspectFit: Bool,
             thinkerBLEEnabled: Bool,
             thinkerBLEByteCat: Bool,
             onState: @escaping (String) -> Void,
@@ -129,6 +136,7 @@ final class SiqiKoveOutput {
             self.viewportTop = clampedTop
             self.viewportHeight = max(64, min(viewportHeight, safeH - clampedTop))
             self.overscanX = max(1.0, overscanX)
+            self.aspectFit = aspectFit
             self.thinkerBLEEnabled = thinkerBLEEnabled
             self.thinkerBLEByteCat = thinkerBLEByteCat
             self.onState = onState
@@ -220,7 +228,7 @@ final class SiqiKoveOutput {
             server.stop()
         }
 
-        func append(_ data: Data, keyframe: Bool) {
+        func append(_ data: Data, keyframe: Bool, orientation: CGImagePropertyOrientation = .up) {
             if videoMode == .passthrough {
                 guard lock.synchronized({ !cancelled && acceptingFrames }) else { return }
                 appendPassthrough(data)
@@ -238,6 +246,7 @@ final class SiqiKoveOutput {
                 guard !skipping || keyframe else { return (false, false) }
                 skipping = false
                 queued += 1
+                pendingOrientation = orientation
                 return (true, false)
             }
             if needsKeyframe { requestKeyframe() }
@@ -245,7 +254,8 @@ final class SiqiKoveOutput {
             queue.async { [self] in
                 defer { lock.synchronized { queued -= 1 } }
                 guard lock.synchronized({ !cancelled && acceptingFrames }) else { return }
-                decode(data, keyframe: keyframe)
+                let orient = lock.synchronized { pendingOrientation }
+                decode(data, keyframe: keyframe, orientation: orient)
             }
         }
 
@@ -320,7 +330,7 @@ final class SiqiKoveOutput {
             }
         }
 
-        private func decode(_ data: Data, keyframe: Bool) {
+        private func decode(_ data: Data, keyframe: Bool, orientation: CGImagePropertyOrientation) {
             do {
                 var picture: [Data] = []
                 for unit in try AnnexB.units(in: data) {
@@ -362,6 +372,7 @@ final class SiqiKoveOutput {
                 if let error { throw error }
                 if let image {
                     latest = image
+                    latestOrientation = orientation
                     fresh = true
                 }
             } catch {
@@ -447,9 +458,12 @@ final class SiqiKoveOutput {
         private func fittedImage(_ image: CVPixelBuffer) throws -> CVPixelBuffer {
             let width = streamWidth
             let height = streamHeight
+            let orientation = lock.synchronized { latestOrientation }
             let srcWidth = CVPixelBufferGetWidth(image)
             let srcHeight = CVPixelBufferGetHeight(image)
-            let isIdentity = srcWidth == width
+            let isIdentity = orientation == .up
+                && !aspectFit
+                && srcWidth == width
                 && srcHeight == height
                 && viewportTop == 0
                 && viewportHeight == height
@@ -465,7 +479,7 @@ final class SiqiKoveOutput {
                 throw ConfigurationError("无法分配思骑缩放画面（\(status)）")
             }
 
-            if CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA {
+            if orientation == .up && !aspectFit, CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA {
                 CVPixelBufferLockBaseAddress(image, .readOnly)
                 CVPixelBufferLockBaseAddress(dst, [])
                 defer {
@@ -526,20 +540,38 @@ final class SiqiKoveOutput {
                 }
             }
 
-            // 非 32BGRA 格式兜底：使用软件 CoreImage 合成到黑色底图的有效视口（注意 CoreImage 原点在左下角）
+            // 非 32BGRA / 镜像自适应模式 / 屏幕旋转：使用 CoreImage 合成到黑色底图的有效视口（原点在左下角）
             let fullBounds = CGRect(x: 0, y: 0, width: width, height: height)
-            let source = CIImage(cvPixelBuffer: image)
-            let scaledW = CGFloat(width) * CGFloat(overscanX)
-            let offsetX = (CGFloat(width) - scaledW) * 0.5
+            let rawSource = CIImage(cvPixelBuffer: image)
+            let source = orientation == .up
+                ? rawSource
+                : rawSource.oriented(forExifOrientation: Int32(orientation.rawValue))
+            let ext = source.extent
             let ciY = CGFloat(height - viewportTop - viewportHeight)
-            let scaleX = scaledW / max(1, source.extent.width)
-            let scaleY = CGFloat(viewportHeight) / max(1, source.extent.height)
             let viewportBounds = CGRect(x: 0, y: ciY, width: CGFloat(width), height: CGFloat(viewportHeight))
-            let transformed = source
-                .transformed(by: CGAffineTransform(translationX: -source.extent.origin.x, y: -source.extent.origin.y))
-                .transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
-                .transformed(by: CGAffineTransform(translationX: offsetX, y: ciY))
-                .cropped(to: viewportBounds)
+            let transformed: CIImage
+            if aspectFit {
+                let scale = min(CGFloat(width) / max(1, ext.width), CGFloat(viewportHeight) / max(1, ext.height))
+                let drawW = ext.width * scale
+                let drawH = ext.height * scale
+                let offX = (CGFloat(width) - drawW) * 0.5
+                let offY = ciY + (CGFloat(viewportHeight) - drawH) * 0.5
+                transformed = source
+                    .transformed(by: CGAffineTransform(translationX: -ext.origin.x, y: -ext.origin.y))
+                    .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                    .transformed(by: CGAffineTransform(translationX: offX, y: offY))
+                    .cropped(to: viewportBounds)
+            } else {
+                let scaledW = CGFloat(width) * CGFloat(overscanX)
+                let offsetX = (CGFloat(width) - scaledW) * 0.5
+                let scaleX = scaledW / max(1, ext.width)
+                let scaleY = CGFloat(viewportHeight) / max(1, ext.height)
+                transformed = source
+                    .transformed(by: CGAffineTransform(translationX: -ext.origin.x, y: -ext.origin.y))
+                    .transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+                    .transformed(by: CGAffineTransform(translationX: offsetX, y: ciY))
+                    .cropped(to: viewportBounds)
+            }
             let composited = transformed.composited(over: CIImage(color: .black).cropped(to: fullBounds))
             compositor.render(
                 composited,

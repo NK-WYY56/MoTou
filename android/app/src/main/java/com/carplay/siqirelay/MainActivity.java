@@ -14,6 +14,7 @@ import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.SurfaceTexture;
 import android.hardware.input.InputManager;
+import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -37,9 +38,11 @@ import android.widget.Toast;
 import com.carplay.siqirelay.carlife.CarLifeLocalReceiver;
 import com.carplay.siqirelay.carplay.AutoConnectManager;
 import com.carplay.siqirelay.carplay.DiPlayConfigOptimizer;
+import com.carplay.siqirelay.carplay.PhoneScreenMirrorStreamer;
 import com.carplay.siqirelay.input.BluetoothControllerHelper;
 import com.carplay.siqirelay.input.HandlebarKeyBridge;
 import com.carplay.siqirelay.kove.KoveClusterServer;
+import com.carplay.siqirelay.kove.KoveEasyConnServer;
 import com.carplay.siqirelay.kove.KoveJpegClusterClient;
 import com.carplay.siqirelay.ui.DiPlayStyle;
 import com.shilapi.xcertplay.SiQiRelayBridge;
@@ -59,6 +62,7 @@ import java.util.Locale;
  */
 public class MainActivity extends Activity {
     private static final int REQ_RUNTIME_PERMS = 1001;
+    private static final int REQ_MEDIA_PROJECTION = 1002;
     private static final String PREF_ONBOARDING = "motou_onboarding_prefs";
     private static final String KEY_FIRST_LAUNCH_GUIDE_SHOWN = "first_launch_guide_shown_v1";
 
@@ -79,6 +83,7 @@ public class MainActivity extends Activity {
     private Button btnOpenSettings;
     private Button btnModeCarplay;
     private Button btnModeCarlife;
+    private Button btnModeMirror;
     private Button btnStartVirtualCarplay;
     private Button btnOpenDiplaySetup;
     private Button btnEnterCarplay;
@@ -100,7 +105,9 @@ public class MainActivity extends Activity {
 
     private KoveClusterServer.ClusterStateListener uiClusterListener;
     private KoveJpegClusterClient.Listener jpegClusterListener;
+    private KoveEasyConnServer.Listener easyConnListener;
     private CarLifeLocalReceiver.Listener carLifeListener;
+    private PhoneScreenMirrorStreamer.Listener mirrorListener;
     private HandlebarKeyBridge.OnKeyEventListener handlebarKeyListener;
     private InputManager inputManager;
     private DiPlayStyle.Palette palette;
@@ -283,6 +290,7 @@ public class MainActivity extends Activity {
         tvAudioRouteChip = findViewById(R.id.tv_audio_route_chip);
         btnModeCarplay = findViewById(R.id.btn_mode_carplay);
         btnModeCarlife = findViewById(R.id.btn_mode_carlife);
+        btnModeMirror = findViewById(R.id.btn_mode_mirror);
         btnStartVirtualCarplay = findViewById(R.id.btn_start_virtual_carplay);
         btnOpenDiplaySetup = findViewById(R.id.btn_open_diplay_setup);
         btnEnterCarplay = findViewById(R.id.btn_enter_carplay);
@@ -354,8 +362,28 @@ public class MainActivity extends Activity {
 
         btnModeCarplay.setOnClickListener(v -> switchProjectionMode(DiPlayConfigOptimizer.SOURCE_MODE_CARPLAY));
         btnModeCarlife.setOnClickListener(v -> switchProjectionMode(DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE));
+        btnModeMirror.setOnClickListener(v -> switchProjectionMode(DiPlayConfigOptimizer.SOURCE_MODE_MIRROR));
 
         btnStartVirtualCarplay.setOnClickListener(v -> {
+            if (isMirrorMode()) {
+                if (bridgeService == null || bridgeService.getPhoneMirrorStreamer() == null) {
+                    Toast.makeText(this, "后台服务尚未就绪", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (bridgeService.getPhoneMirrorStreamer().isMirroring()) {
+                    bridgeService.stopPhoneMirror();
+                    Toast.makeText(this, "已停止手机镜像", Toast.LENGTH_SHORT).show();
+                    updateIphoneUi();
+                } else {
+                    MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+                    if (mpm == null) {
+                        Toast.makeText(this, "当前系统不支持屏幕镜像", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION);
+                }
+                return;
+            }
             if (isCarLifeMode()) {
                 if (bridgeService == null || bridgeService.getCarLifeReceiver() == null) {
                     Toast.makeText(this, "后台服务尚未就绪", Toast.LENGTH_SHORT).show();
@@ -398,6 +426,10 @@ public class MainActivity extends Activity {
         });
 
         btnOpenDiplaySetup.setOnClickListener(v -> {
+            if (isMirrorMode()) {
+                showPhoneMirrorGuideDialog();
+                return;
+            }
             if (isCarLifeMode()) {
                 String pkg = CarLifeLocalReceiver.launchLocalCarLifeApp(this);
                 if (pkg == null) {
@@ -430,6 +462,13 @@ public class MainActivity extends Activity {
         });
 
         btnEnterCarplay.setOnClickListener(v -> {
+            if (isMirrorMode()) {
+                if (bridgeService != null && bridgeService.getPhoneMirrorStreamer() != null) {
+                    bridgeService.getPhoneMirrorStreamer().forceKeyframe();
+                    Toast.makeText(this, "已刷新镜像关键帧", Toast.LENGTH_SHORT).show();
+                }
+                return;
+            }
             if (isCarLifeMode()) {
                 openCarLifeFullscreenPreview();
                 return;
@@ -485,6 +524,26 @@ public class MainActivity extends Activity {
 
     private void updateClusterUi() {
         DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(this);
+        if (preset.transport == DiPlayConfigOptimizer.TRANSPORT_EASYCONN) {
+            KoveEasyConnServer ec = bridgeService != null ? bridgeService.getEasyConnServer() : null;
+            boolean connected = ec != null && ec.isConnected();
+            long frames = ec != null ? ec.getSentFrames() : 0L;
+            String statusText = ec != null ? ec.getStatusText() : "待连接 450RR（亿联仪表）";
+            if (connected) {
+                tvClusterConn.setText(preset.title + " 已连接");
+                tvClusterConn.setTextColor(palette.success);
+                tvVideoStreamStatus.setText("推流中");
+                DiPlayStyle.styleChip(tvVideoStreamStatus, palette, palette.success);
+                tvClusterDesc.setText(statusText + " · 已发送 " + frames + " 帧 (" + ec.getNegotiatedWidth() + "×" + ec.getNegotiatedHeight() + ")");
+            } else {
+                tvClusterConn.setText("等待 " + preset.title + " 连接");
+                tvClusterConn.setTextColor(palette.textPrimary);
+                tvVideoStreamStatus.setText("探测中");
+                DiPlayStyle.styleChip(tvVideoStreamStatus, palette, palette.accent);
+                tvClusterDesc.setText(statusText);
+            }
+            return;
+        }
         if (preset.transport != DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE) {
             KoveJpegClusterClient jpegClient = bridgeService != null ? bridgeService.getJpegClusterClient() : null;
             boolean connected = jpegClient != null && jpegClient.isConnected();
@@ -538,6 +597,10 @@ public class MainActivity extends Activity {
 
     private boolean isCarLifeMode() {
         return DiPlayConfigOptimizer.getProjectionSourceMode(this) == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE;
+    }
+
+    private boolean isMirrorMode() {
+        return DiPlayConfigOptimizer.getProjectionSourceMode(this) == DiPlayConfigOptimizer.SOURCE_MODE_MIRROR;
     }
 
     private void switchProjectionMode(int mode) {
@@ -696,10 +759,50 @@ public class MainActivity extends Activity {
 
     private void updateIphoneUi() {
         boolean carLife = isCarLifeMode();
-        DiPlayStyle.styleSegmentedButton(btnModeCarplay, palette, !carLife);
+        boolean mirror = isMirrorMode();
+        boolean carPlay = !carLife && !mirror;
+        DiPlayStyle.styleSegmentedButton(btnModeCarplay, palette, carPlay);
         DiPlayStyle.styleSegmentedButton(btnModeCarlife, palette, carLife);
+        if (btnModeMirror != null) {
+            DiPlayStyle.styleSegmentedButton(btnModeMirror, palette, mirror);
+        }
 
         TextView tvKicker = findViewById(R.id.tv_kicker_iphone);
+        if (mirror) {
+            if (layoutCarlifeInlinePreview != null) {
+                layoutCarlifeInlinePreview.setVisibility(View.GONE);
+            }
+            if (btnCarlifeGuide != null) {
+                btnCarlifeGuide.setVisibility(View.GONE);
+            }
+            if (tvKicker != null) tvKicker.setText("2 · 手机整屏镜像 (免 ROOT)");
+            tvAudioRouteChip.setText("音频: 手机/头盔耳机");
+            DiPlayStyle.styleChip(tvAudioRouteChip, palette, palette.accent);
+
+            btnOpenDiplaySetup.setText("手机镜像说明");
+            btnEnterCarplay.setText("刷新仪表画面");
+
+            PhoneScreenMirrorStreamer pms = bridgeService != null ? bridgeService.getPhoneMirrorStreamer() : null;
+            boolean active = pms != null && pms.isMirroring();
+            DiPlayConfigOptimizer.BikePresetSpec spec = DiPlayConfigOptimizer.getActivePresetSpec(this);
+            if (active) {
+                btnStartVirtualCarplay.setText("停止手机镜像");
+                DiPlayStyle.styleDangerButton(btnStartVirtualCarplay, palette);
+                tvIphoneSession.setText("手机整屏镜像正在推流到仪表");
+                tvIphoneSession.setTextColor(palette.success);
+                tvAutoConnectStatus.setText(pms.getStatusText() + " · 切到高德/百度/视频 App 即可横竖屏镜像显示");
+                tvAutoConnectStatus.setTextColor(palette.success);
+            } else {
+                btnStartVirtualCarplay.setText("启动手机镜像");
+                DiPlayStyle.stylePrimaryButton(btnStartVirtualCarplay, palette);
+                tvIphoneSession.setText("手机整屏镜像就绪（支持任意 App）");
+                tvIphoneSession.setTextColor(palette.textPrimary);
+                tvAutoConnectStatus.setText("按「" + spec.title + "」" + spec.streamWidth + "×" + spec.streamHeight
+                        + " 推流 · 授权系统录屏即可把手机画面原样投到仪表");
+                tvAutoConnectStatus.setTextColor(palette.textSecondary);
+            }
+            return;
+        }
         if (carLife) {
             if (tvKicker != null) tvKicker.setText("2 · 本机 CARLIFE (纯安卓)");
             tvAudioRouteChip.setText("音频: 本机蓝牙耳机");
@@ -902,6 +1005,33 @@ public class MainActivity extends Activity {
             jpegClient.addListener(jpegClusterListener);
         }
 
+        KoveEasyConnServer ecServer = bridgeService.getEasyConnServer();
+        if (ecServer != null) {
+            if (easyConnListener != null) {
+                ecServer.removeListener(easyConnListener);
+            }
+            easyConnListener = new KoveEasyConnServer.Listener() {
+                @Override
+                public void onEasyConnConnected(int width, int height, int fps, String label) {
+                    runOnUiThread(() -> updateClusterUi());
+                }
+
+                @Override
+                public void onEasyConnDisconnected(String reason) {
+                    runOnUiThread(() -> updateClusterUi());
+                }
+
+                @Override
+                public void onEasyConnNeedKeyframe() {}
+
+                @Override
+                public void onEasyConnStatus(String status) {
+                    runOnUiThread(() -> updateClusterUi());
+                }
+            };
+            ecServer.addListener(easyConnListener);
+        }
+
         CarLifeLocalReceiver cl = bridgeService.getCarLifeReceiver();
         if (cl != null) {
             if (carLifeListener != null) {
@@ -919,6 +1049,15 @@ public class MainActivity extends Activity {
                 }
             };
             cl.addListener(carLifeListener);
+        }
+
+        PhoneScreenMirrorStreamer pms = bridgeService.getPhoneMirrorStreamer();
+        if (pms != null) {
+            if (mirrorListener != null) {
+                pms.removeListener(mirrorListener);
+            }
+            mirrorListener = (mirroring, statusText) -> runOnUiThread(() -> updateIphoneUi());
+            pms.addListener(mirrorListener);
         }
 
         reattachInlineCarLifePreviewIfReady();
@@ -1052,13 +1191,46 @@ public class MainActivity extends Activity {
         if (bridgeService != null && bridgeService.getJpegClusterClient() != null && jpegClusterListener != null) {
             bridgeService.getJpegClusterClient().removeListener(jpegClusterListener);
         }
+        if (bridgeService != null && bridgeService.getEasyConnServer() != null && easyConnListener != null) {
+            bridgeService.getEasyConnServer().removeListener(easyConnListener);
+        }
         if (bridgeService != null && bridgeService.getCarLifeReceiver() != null && carLifeListener != null) {
             bridgeService.getCarLifeReceiver().removeListener(carLifeListener);
+        }
+        if (bridgeService != null && bridgeService.getPhoneMirrorStreamer() != null && mirrorListener != null) {
+            bridgeService.getPhoneMirrorStreamer().removeListener(mirrorListener);
         }
         if (isBound) {
             unbindService(serviceConnection);
             isBound = false;
         }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_MEDIA_PROJECTION) {
+            if (resultCode == RESULT_OK && data != null && bridgeService != null) {
+                bridgeService.startPhoneMirror(resultCode, data);
+                Toast.makeText(this, "手机整屏镜像已启动，可切换到高德/百度地图等 App", Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(this, "未授予屏幕镜像权限", Toast.LENGTH_SHORT).show();
+            }
+            updateIphoneUi();
+        }
+    }
+
+    private void showPhoneMirrorGuideDialog() {
+        DiPlayConfigOptimizer.BikePresetSpec spec = DiPlayConfigOptimizer.getActivePresetSpec(this);
+        new AlertDialog.Builder(this)
+                .setTitle("手机整屏镜像使用说明（免 Root）")
+                .setMessage(
+                        "1. 先彻底划掉后台「思骑出行 / 凯越官方 App」，打开仪表投屏并连上仪表 Wi-Fi。\n" +
+                        "2. 在首页卡片 2 切换至「手机镜像」，点「启动手机镜像」并允许系统「开始录制或投射屏幕」（建议选「整个屏幕」）。\n" +
+                        "3. 打开高德地图、百度地图、音乐或视频 App，画面会按「" + spec.title + "」(" + spec.streamWidth + "×" + spec.streamHeight + ") 实时同步到摩托车仪表。\n" +
+                        "4. 支持横竖屏自动适配；退出「摩投」主界面仍可在后台继续推流，声音继续走你的头盔蓝牙耳机。")
+                .setPositiveButton("知道了", null)
+                .show();
     }
 
     private void maybeShowFirstLaunchGuide() {
@@ -1084,7 +1256,8 @@ public class MainActivity extends Activity {
                         "原因：官方 App 在后台运行会抢占仪表 17818 / 15457 / 15456 / 8200 / 11111 端口和蓝牙通道，导致无法连接、黑屏或投屏闪断。\n\n" +
                         "一、车型选择与仪表连接：\n" +
                         "1. 右上角「设置 › 车型与分辨率预设」选择对应车型：\n" +
-                        "   • 凯越 450RR（默认，已精细适配无黑边）\n" +
+                        "   • 凯越 450RR（思骑仪表）（默认，已精细适配无黑边）\n" +
+                        "   • 凯越 450RR（亿联仪表）（EasyConn / PXC 协议，自动发现或网关探测）\n" +
                         "   • 凯越 450 Rally（蓝牙握手，需在仪表长按上键）\n" +
                         "   • 凯越 800X（600×1024 竖屏思骑）\n" +
                         "   • 凯越 625X（Yunmo Wi-Fi，默认 192.168.4.1）\n" +

@@ -1017,3 +1017,194 @@ final class KoveEryaConnection: KoveJpegTransportConnection, @unchecked Sendable
         }
     }
 }
+
+/// iPhone 本机 ReplayKit 屏幕镜像回环传输帧（127.0.0.1:15459）。
+enum SiqiMirrorWire {
+    static let port: UInt16 = 15459
+    static let maxPayloadSize = 4 * 1024 * 1024
+
+    struct Packet: Equatable {
+        let annexB: Data
+        let isKeyframe: Bool
+        let orientation: UInt8
+    }
+
+    static func encodeFrame(annexB: Data, isKeyframe: Bool, orientation: UInt8) -> Data {
+        let payloadLen = UInt32(2 + annexB.count)
+        var out = Data(capacity: 6 + annexB.count)
+        var beLen = payloadLen.bigEndian
+        withUnsafeBytes(of: &beLen) { out.append(contentsOf: $0) }
+        out.append(isKeyframe ? 1 : 0)
+        out.append(orientation)
+        out.append(annexB)
+        return out
+    }
+
+    static func readFrame(_ read: (Int) throws -> Data) throws -> Packet {
+        let lenBytes = try read(4)
+        let len = (Int(lenBytes[0]) << 24)
+            | (Int(lenBytes[1]) << 16)
+            | (Int(lenBytes[2]) << 8)
+            | Int(lenBytes[3])
+        guard len >= 2, len <= maxPayloadSize else {
+            throw KoveProtocolError.protocolFailure("镜像帧长度异常：\(len)")
+        }
+        let body = try read(len)
+        let flags = body[0]
+        let orient = body[1]
+        let annexB = body.subdata(in: 2..<body.count)
+        return Packet(annexB: annexB, isKeyframe: (flags & 1) != 0, orientation: orient)
+    }
+}
+
+/// 凯越 450RR 亿联仪表（EasyConn / PXC）协议编解码。
+enum KoveEasyConnProtocol {
+    static let portVideo: UInt16 = 10920
+    static let portMedia: UInt16 = 10921
+    static let portControl: UInt16 = 10922
+    static let portProbe: UInt16 = 10930
+
+    static let cmdChannelControl: UInt32 = 0x10000
+    static let cmdChannelData: UInt32 = 0x20000
+    static let cmdClientInfo: UInt32 = 0x10010
+    static let cmdQuerySpeed: UInt32 = 0x10690
+    static let cmdCheckSN: UInt32 = 0x103E0
+    static let cmdCheckSNResult: UInt32 = 0x201C0
+    static let cmdHeartbeat: UInt32 = 0x70000000
+    static let cmdProbe: UInt32 = 0x70000010
+    static let cmdProbeAck: UInt32 = 0x70000011
+
+    static let auxConfigCapture: UInt16 = 16
+    static let auxGetVersion: UInt16 = 48
+    static let auxMediaHeartbeat: UInt16 = 64
+    static let auxConfigExtend: UInt16 = 96
+    static let auxDataStart: UInt16 = 112
+    static let auxDataNext: UInt16 = 114
+
+    struct ControlFrame: Equatable {
+        let command: UInt32
+        let identifier: UInt32
+        let payload: Data
+    }
+
+    struct AuxFrame: Equatable {
+        let command: UInt16
+        let token: UInt32
+        let payload: Data
+    }
+
+    struct CaptureConfiguration: Equatable {
+        let width: Int
+        let height: Int
+        let fps: Int
+        let encoder: UInt32
+        let extensionFlag: UInt8
+
+        static func parse(_ body: Data) throws -> CaptureConfiguration {
+            guard body.count >= 4 else {
+                throw KoveProtocolError.protocolFailure("EasyConn 媒体配置缺少完整尺寸")
+            }
+            let rawW = Int(u16LE(body, 0))
+            let rawH = Int(u16LE(body, 2))
+            guard (240...1920).contains(rawW), (240...1080).contains(rawH) else {
+                throw KoveProtocolError.protocolFailure("EasyConn 媒体尺寸超出安全范围：\(rawW)×\(rawH)")
+            }
+            let reportedFPS = body.count >= 8 ? u32LE(body, 4) : nil
+            let fps = reportedFPS.flatMap { (1...60).contains($0) ? Int($0) : nil }
+                ?? ((rawW == 800 && rawH == 386) ? 25 : 30)
+            let rawEnc = body.count >= 12 ? u32LE(body, 8) : 2
+            let enc = rawEnc == 0 ? 2 : rawEnc
+            let ext = body.count >= 30 ? body[body.startIndex + 29] : 0
+            let alignedW = rawW & ~1
+            let alignedH = (rawH % 2 == 0) ? rawH : rawH + 1
+            return CaptureConfiguration(width: alignedW, height: alignedH, fps: fps, encoder: enc, extensionFlag: ext)
+        }
+    }
+
+    static func control(_ command: UInt32, identifier: UInt32 = 0, payload: Data = Data()) throws -> Data {
+        guard payload.count <= 65_536 - 16 else {
+            throw KoveProtocolError.protocolFailure("EasyConn 控制帧过长")
+        }
+        let size = UInt32(16 + payload.count)
+        var data = Data(capacity: Int(size))
+        for val in [command, size, command ^ size, identifier] {
+            appendLE(val, to: &data)
+        }
+        data.append(payload)
+        return data
+    }
+
+    static func readControl(_ read: (Int) throws -> Data) throws -> ControlFrame {
+        let head = try read(16)
+        guard head.count == 16 else {
+            throw KoveProtocolError.protocolFailure("EasyConn 控制头截断")
+        }
+        let cmd = u32LE(head, 0)
+        let len = Int(u32LE(head, 4))
+        let xor = u32LE(head, 8)
+        let ident = u32LE(head, 12)
+        guard (16...65_536).contains(len), xor == (cmd ^ UInt32(len)) else {
+            throw KoveProtocolError.protocolFailure("EasyConn 控制帧长度或异或校验失败")
+        }
+        let payload = try read(len - 16)
+        return ControlFrame(command: cmd, identifier: ident, payload: payload)
+    }
+
+    static func auxiliary(_ command: UInt16, token: UInt32 = 0, payload: Data = Data()) throws -> Data {
+        guard payload.count <= 8_192 else {
+            throw KoveProtocolError.protocolFailure("EasyConn 媒体控制帧过长")
+        }
+        var data = Data(capacity: 8 + payload.count)
+        appendLE(command, to: &data)
+        appendLE(UInt16(payload.count), to: &data)
+        appendLE(token, to: &data)
+        data.append(payload)
+        return data
+    }
+
+    static func readAuxiliary(_ read: (Int) throws -> Data) throws -> AuxFrame {
+        let head = try read(8)
+        guard head.count == 8 else {
+            throw KoveProtocolError.protocolFailure("EasyConn 媒体控制头截断")
+        }
+        let cmd = u16LE(head, 0)
+        let len = Int(u16LE(head, 2))
+        let tok = u32LE(head, 4)
+        guard len <= 8_192 else {
+            throw KoveProtocolError.protocolFailure("EasyConn 媒体控制载荷过长")
+        }
+        let payload = try read(len)
+        return AuxFrame(command: cmd, token: tok, payload: payload)
+    }
+
+    static func h264Packet(_ accessUnit: Data) throws -> Data {
+        guard accessUnit.count > 4, accessUnit.count <= 8 * 1024 * 1024,
+              accessUnit.starts(with: [0x00, 0x00, 0x00, 0x01]) else {
+            throw KoveProtocolError.protocolFailure("EasyConn H.264 Annex B 帧无效")
+        }
+        var out = Data(capacity: 4 + accessUnit.count)
+        appendLE(UInt32(accessUnit.count), to: &out)
+        out.append(accessUnit)
+        return out
+    }
+
+    static func trimNullJSONObject(_ data: Data) -> [String: Any]? {
+        var trimmed = data
+        while trimmed.last == 0 { trimmed.removeLast() }
+        return try? JSONSerialization.jsonObject(with: trimmed) as? [String: Any]
+    }
+
+    static func appendLE<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+        var little = value.littleEndian
+        Swift.withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
+    }
+
+    static func u16LE(_ data: Data, _ offset: Int) -> UInt16 {
+        let idx = data.startIndex + offset
+        return UInt16(data[idx]) | (UInt16(data[idx + 1]) << 8)
+    }
+
+    static func u32LE(_ data: Data, _ offset: Int) -> UInt32 {
+        UInt32(u16LE(data, offset)) | (UInt32(u16LE(data, offset + 2)) << 16)
+    }
+}

@@ -147,11 +147,13 @@ enum SiqiClusterTransport: Int, Sendable {
     case thinkerRide = 0 // 思骑无线协议 (17818 / 15457 / 15456 H.264)
     case yunmo = 1       // Yunmo TCP 8200 JPEG (凯越 625X)
     case erya = 2        // Erya TCP 11111 / 11113 JPEG 420 (凯越官方仪表)
+    case easyConn = 3    // EasyConn / PXC TCP 10920/10921/10922 H.264 (凯越 450RR 亿联仪表)
 }
 
-/// 思骑 / 凯越全系车型仪表预设（同步 CarWithin 最新支持列表，并保留 450RR 实测标定参数）。
+/// 思骑 / 凯越全系车型仪表预设（同步 CarWithin 最新支持列表，并区分 450RR 思骑/亿联双仪表）。
 enum SiqiBikePreset: Int, CaseIterable, Sendable {
     case kove450RR = 0
+    case kove450RREasyConn = 6
     case kove450Rally = 2
     case kove800X = 3
     case kove625X = 4
@@ -160,9 +162,10 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
 
     var title: String {
         switch self {
-        case .kove450RR: return "思骑出行 / 凯越 450RR"
-        case .kove450Rally: return "思骑出行 / 凯越 450 Rally"
-        case .kove800X: return "思骑出行 / 凯越 800X（竖屏）"
+        case .kove450RR: return "凯越 450RR（思骑仪表）"
+        case .kove450RREasyConn: return "凯越 450RR（亿联仪表）"
+        case .kove450Rally: return "凯越 450 Rally（思骑）"
+        case .kove800X: return "凯越 800X（思骑竖屏）"
         case .kove625X: return "凯越 625X（Yunmo Wi-Fi）"
         case .koveErya: return "凯越官方仪表（Erya Wi-Fi）"
         case .custom: return "自定义分辨率（其他车型/黑屏调试）"
@@ -171,8 +174,9 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
 
     var shortTitle: String {
         switch self {
-        case .kove450RR: return "凯越 450RR"
-        case .kove450Rally: return "凯越 450 Rally"
+        case .kove450RR: return "450RR 思骑"
+        case .kove450RREasyConn: return "450RR 亿联"
+        case .kove450Rally: return "450 Rally"
         case .kove800X: return "凯越 800X"
         case .kove625X: return "凯越 625X"
         case .koveErya: return "凯越 Erya"
@@ -183,7 +187,9 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
     var description: String {
         switch self {
         case .kove450RR:
-            return "直角无圆角黑边 · 四边等距留白 · 1:1 图标比例矫正"
+            return "思骑 H.264 · 直角无圆角黑边 · 四边等距留白 · 1:1 图标比例矫正"
+        case .kove450RREasyConn:
+            return "亿联 / EasyConn (PXC) H.264 投屏 · 自动发现 _EasyConn._tcp 或网关 10930 探测"
         case .kove450Rally:
             return "1280×640 思骑 H.264 + 蓝牙分包握手（连后请在仪表长按上键确认）"
         case .kove800X:
@@ -199,6 +205,7 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
 
     var transport: SiqiClusterTransport {
         switch self {
+        case .kove450RREasyConn: return .easyConn
         case .kove625X: return .yunmo
         case .koveErya: return .erya
         case .kove450RR, .kove450Rally, .kove800X, .custom: return .thinkerRide
@@ -213,22 +220,22 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
         self == .kove450Rally
     }
 
-    var defaultTargetIP: String { "192.168.4.1" }
+    var defaultTargetIP: String { self == .kove450RREasyConn ? "" : "192.168.4.1" }
 
     var targetFPS: Int {
         switch self {
         case .kove625X, .koveErya: return 10
-        case .kove450RR, .kove450Rally, .kove800X, .custom: return 30
+        case .kove450RR, .kove450RREasyConn, .kove450Rally, .kove800X, .custom: return 30
         }
     }
 
-    /// CarPlay 基准虚拟画布（450RR 16:7 保持 2560×1120 实测标定）。
+    /// CarPlay 基准虚拟画布（450RR 思骑 16:7 保持 2560×1120 实测标定）。
     var baseWidth: Int {
         switch self {
         case .kove800X: return 600
         case .kove625X, .koveErya: return 640
         case .kove450RR: return 2560
-        case .kove450Rally, .custom: return 1280
+        case .kove450RREasyConn, .kove450Rally, .custom: return 1280
         }
     }
 
@@ -237,11 +244,11 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
         case .kove800X: return 1024
         case .kove625X, .koveErya: return 480
         case .kove450RR: return 1120
-        case .kove450Rally, .custom: return 640
+        case .kove450RREasyConn, .kove450Rally, .custom: return 640
         }
     }
 
-    /// 推流到仪表画面中的有效显示视口（450RR y = 78..562；其余凯越车型全屏铺满）。
+    /// 推流到仪表画面中的有效显示视口（450RR 思骑 y = 78..562；其余凯越车型全屏铺满）。
     var viewportTop: Int { self == .kove450RR ? 78 : 0 }
 
     var viewportHeight: Int {
@@ -256,7 +263,7 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
         switch self {
         case .kove800X: return 600
         case .kove625X, .koveErya: return 640
-        case .kove450RR, .kove450Rally, .custom: return SiqiKoveProtocol.width
+        case .kove450RR, .kove450RREasyConn, .kove450Rally, .custom: return SiqiKoveProtocol.width
         }
     }
 
@@ -264,7 +271,7 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
         switch self {
         case .kove800X: return 1024
         case .kove625X, .koveErya: return 480
-        case .kove450RR, .kove450Rally, .custom: return SiqiKoveProtocol.height
+        case .kove450RR, .kove450RREasyConn, .kove450Rally, .custom: return SiqiKoveProtocol.height
         }
     }
 
@@ -273,6 +280,7 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
     var modelName: String {
         switch self {
         case .kove450RR: return "Kove-450RR-CarPlay"
+        case .kove450RREasyConn: return "Kove-450RR-EasyConn"
         case .kove450Rally: return "Kove-450Rally-CarPlay"
         case .kove800X: return "Kove-800X-CarPlay"
         case .kove625X: return "Kove-625X-CarPlay"
@@ -288,7 +296,7 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
         customProfile: SiqiCustomDisplayProfile
     ) -> SiqiResolvedDisplayPlan {
         switch self {
-        case .kove450RR, .kove450Rally, .kove800X, .kove625X, .koveErya:
+        case .kove450RR, .kove450RREasyConn, .kove450Rally, .kove800X, .kove625X, .koveErya:
             let canvas = carPlayCanvasSize(for: icon, videoMode: videoMode)
             let vp = viewportRect(for: videoMode)
             let sa = airPlaySafeArea(for: videoMode)
@@ -341,7 +349,7 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
         }
     }
 
-    /// 按车型基准尺寸（450RR 2560×1120 与 Android 实测一致；800X 竖屏 600×1024；625X/Erya 4:3 等比高清）计算 CarPlay 画布：
+    /// 按车型基准尺寸（450RR 思骑 2560×1120 与 Android 实测一致；亿联 1280×640；800X 竖屏 600×1024）计算 CarPlay 画布：
     func carPlayCanvasSize(for icon: SiqiIconSizePreset, videoMode: SiqiVideoMode) -> (width: Int, height: Int) {
         switch videoMode {
         case .transcode:
@@ -349,7 +357,7 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
             case .kove450RR:
                 return (Self.scaleEven(baseWidth, percent: icon.scalePercent),
                         Self.scaleEven(baseHeight, percent: icon.scalePercent))
-            case .kove450Rally:
+            case .kove450RREasyConn, .kove450Rally:
                 switch icon {
                 case .xl: return (1024, 512)
                 case .large: return (1280, 640)

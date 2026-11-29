@@ -25,7 +25,12 @@ public class CarPlayVirtualPipeline {
     public static final int FPS = 30;
     public static final int BITRATE = 2500000;
 
+    public interface H264Sink {
+        void onH264Frame(byte[] annexB, boolean isKeyframe);
+    }
+
     private final KoveClusterServer clusterServer;
+    private volatile H264Sink customSink;
     private int streamWidth = WIDTH;
     private int streamHeight = HEIGHT;
     private MediaCodec encoder;
@@ -37,6 +42,10 @@ public class CarPlayVirtualPipeline {
 
     public CarPlayVirtualPipeline(KoveClusterServer clusterServer) {
         this.clusterServer = clusterServer;
+    }
+
+    public void setCustomSink(H264Sink sink) {
+        this.customSink = sink;
     }
 
     public void setStreamingToCluster(boolean streaming) {
@@ -153,15 +162,18 @@ public class CarPlayVirtualPipeline {
 
                             if (isConfig) {
                                 cachedSpsPps = Arrays.copyOf(scratch, bufferInfo.size);
-                                if (clusterServer != null) {
+                                if (customSink == null && clusterServer != null) {
                                     clusterServer.updateSpsPps(cachedSpsPps);
                                 }
-                            } else if (isStreamingToCluster && clusterServer != null) {
-                                if (isKeyframe) {
-                                    byte[] payload = ensureSpsPpsOnKeyframe(scratch, bufferInfo.size);
-                                    clusterServer.enqueueH264Frame(payload, true);
-                                } else {
-                                    clusterServer.enqueueH264Frame(Arrays.copyOf(scratch, bufferInfo.size), false);
+                            } else if (isStreamingToCluster) {
+                                H264Sink sink = customSink;
+                                byte[] payload = isKeyframe
+                                        ? ensureSpsPpsOnKeyframe(scratch, bufferInfo.size)
+                                        : Arrays.copyOf(scratch, bufferInfo.size);
+                                if (sink != null) {
+                                    sink.onH264Frame(payload, isKeyframe);
+                                } else if (clusterServer != null) {
+                                    clusterServer.enqueueH264Frame(payload, isKeyframe);
                                 }
                             }
                         }

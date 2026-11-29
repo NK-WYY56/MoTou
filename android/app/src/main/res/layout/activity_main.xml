@@ -181,20 +181,33 @@
                     android:layout_width="0dp"
                     android:layout_height="36dp"
                     android:layout_weight="1"
-                    android:layout_marginEnd="4dp"
+                    android:layout_marginEnd="3dp"
+                    android:paddingHorizontal="4dp"
                     android:maxLines="1"
-                    android:text="无线 CarPlay (中继)"
-                    android:textSize="12sp" />
+                    android:text="无线 CarPlay"
+                    android:textSize="11sp" />
 
                 <Button
                     android:id="@+id/btn_mode_carlife"
                     android:layout_width="0dp"
                     android:layout_height="36dp"
                     android:layout_weight="1"
-                    android:layout_marginStart="4dp"
+                    android:layout_marginHorizontal="3dp"
+                    android:paddingHorizontal="4dp"
                     android:maxLines="1"
-                    android:text="本机 CarLife (纯安卓)"
-                    android:textSize="12sp" />
+                    android:text="本机 CarLife"
+                    android:textSize="11sp" />
+
+                <Button
+                    android:id="@+id/btn_mode_mirror"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_weight="1"
+                    android:layout_marginStart="3dp"
+                    android:paddingHorizontal="4dp"
+                    android:maxLines="1"
+                    android:text="手机镜像"
+                    android:textSize="11sp" />
             </LinearLayout>
 
             <TextView

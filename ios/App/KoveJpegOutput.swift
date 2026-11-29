@@ -43,9 +43,9 @@ final class KoveJpegOutput {
         next.start()
     }
 
-    func append(_ data: Data, codec: VideoCodec, keyframe: Bool) {
+    func append(_ data: Data, codec: VideoCodec, keyframe: Bool, orientation: CGImagePropertyOrientation = .up) {
         guard codec == .h264 else { return }
-        session?.append(data, keyframe: keyframe)
+        session?.append(data, keyframe: keyframe, orientation: orientation)
     }
 
     func forceKeyframe() {
@@ -82,6 +82,7 @@ final class KoveJpegOutput {
         private var decodeError: Error?
         private lazy var ciContext = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
         private var lastEncodedUptime = -Double.infinity
+        private var pendingOrientation: CGImagePropertyOrientation = .up
         private var targetFPS = 10
         private var conn: KoveJpegTransportConnection?
         private var lastSentFrames: Int64 = 0
@@ -224,7 +225,7 @@ final class KoveJpegOutput {
             conn?.stop()
         }
 
-        func append(_ data: Data, keyframe: Bool) {
+        func append(_ data: Data, keyframe: Bool, orientation: CGImagePropertyOrientation = .up) {
             lock.lock()
             let canRun = !cancelled && (conn?.isConnected ?? false)
             if !canRun {
@@ -244,6 +245,7 @@ final class KoveJpegOutput {
             }
             skipping = false
             queued += 1
+            pendingOrientation = orientation
             lock.unlock()
 
             queue.async { [weak self] in
@@ -254,11 +256,12 @@ final class KoveJpegOutput {
                     self.lock.unlock()
                 }
                 guard self.active else { return }
-                self.decodeAndSend(data, keyframe: keyframe)
+                self.lock.lock(); let orient = self.pendingOrientation; self.lock.unlock()
+                self.decodeAndSend(data, keyframe: keyframe, orientation: orient)
             }
         }
 
-        private func decodeAndSend(_ accessUnit: Data, keyframe: Bool) {
+        private func decodeAndSend(_ accessUnit: Data, keyframe: Bool, orientation: CGImagePropertyOrientation) {
             guard let conn, conn.isConnected else { return }
             do {
                 var picture: [Data] = []
@@ -312,7 +315,7 @@ final class KoveJpegOutput {
                 lastEncodedUptime = now
 
                 let size = conn.negotiatedSize
-                guard let jpegData = encodeJPEG(pixelBuffer: pixelBuffer, targetWidth: size.width, targetHeight: size.height) else {
+                guard let jpegData = encodeJPEG(pixelBuffer: pixelBuffer, orientation: orientation, targetWidth: size.width, targetHeight: size.height) else {
                     return
                 }
                 conn.sendJPEG(jpegData)
@@ -322,10 +325,11 @@ final class KoveJpegOutput {
             }
         }
 
-        private func encodeJPEG(pixelBuffer: CVPixelBuffer, targetWidth: Int, targetHeight: Int) -> Data? {
+        private func encodeJPEG(pixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation, targetWidth: Int, targetHeight: Int) -> Data? {
             let tw = max(16, targetWidth)
             let th = max(16, targetHeight)
-            let src = CIImage(cvPixelBuffer: pixelBuffer)
+            let rawSrc = CIImage(cvPixelBuffer: pixelBuffer)
+            let src = orientation == .up ? rawSrc : rawSrc.oriented(forExifOrientation: Int32(orientation.rawValue))
             let ext = src.extent
             guard ext.width > 1, ext.height > 1 else { return nil }
 

@@ -57,12 +57,27 @@ for path in sorted(root.glob('App/BundledIdentity/*')):
     ref = add('ref:'+relative, f'isa = PBXFileReference; lastKnownFileType = file; path = {q(relative)}; sourceTree = "<group>";')
     refs.append(ref)
     resource_builds.append(add('build:'+relative, f'isa = PBXBuildFile; fileRef = {ref};'))
-product = add('product', 'isa = PBXFileReference; explicitFileType = wrapper.application; path = TDSCarKit.app; sourceTree = BUILT_PRODUCTS_DIR;')
-products = add('products', f'isa = PBXGroup; name = Products; children = ({product},); sourceTree = "<group>";')
-add('group', f'isa = PBXGroup; children = ({",".join(refs + [products])},); sourceTree = "<group>";')
 add('sources', f'isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ({",".join(builds)},); runOnlyForDeploymentPostprocessing = 0;')
 add('resources', f'isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ({",".join(resource_builds)},); runOnlyForDeploymentPostprocessing = 0;')
 add('frameworks', 'isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;')
+
+product = add('product', 'isa = PBXFileReference; explicitFileType = wrapper.application; path = TDSCarKit.app; sourceTree = BUILT_PRODUCTS_DIR;')
+# BroadcastUpload app extension target (MoTouBroadcastUpload.appex)
+ext_src_rel = 'BroadcastUpload/SampleHandler.swift'
+ext_src_ref = add('ref:' + ext_src_rel, f'isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = {q(ext_src_rel)}; sourceTree = "<group>";')
+ext_src_build = add('build:' + ext_src_rel, f'isa = PBXBuildFile; fileRef = {ext_src_ref};')
+ext_plist_rel = 'BroadcastUpload/Info.plist'
+ext_plist_ref = add('ref:' + ext_plist_rel, f'isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = {q(ext_plist_rel)}; sourceTree = "<group>";')
+ext_product = add('ext-product', 'isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = MoTouBroadcastUpload.appex; sourceTree = BUILT_PRODUCTS_DIR;')
+ext_embed_build = add('ext-embed-build', f'isa = PBXBuildFile; fileRef = {ext_product}; settings = {{ATTRIBUTES = (RemoveHeadersOnCopy, ); }};')
+refs.extend([ext_src_ref, ext_plist_ref])
+products = add('products', f'isa = PBXGroup; name = Products; children = ({product},{ext_product},); sourceTree = "<group>";')
+add('group', f'isa = PBXGroup; children = ({",".join(refs + [products])},); sourceTree = "<group>";')
+add('ext-sources', f'isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ({ext_src_build},); runOnlyForDeploymentPostprocessing = 0;')
+add('ext-frameworks', 'isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;')
+add('ext-resources', 'isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;')
+add('embed-extensions', f'isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 13; files = ({ext_embed_build},); name = "Embed Foundation Extensions"; runOnlyForDeploymentPostprocessing = 0;')
+
 common = {
 'PRODUCT_NAME':'TDSCarKit', 'PRODUCT_BUNDLE_IDENTIFIER':'com.nkwyy56.motou', 'SWIFT_VERSION':'5.0',
 'IPHONEOS_DEPLOYMENT_TARGET':'15.0', 'MACOSX_DEPLOYMENT_TARGET':'13.3', 'TARGETED_DEVICE_FAMILY':'1,2',
@@ -75,20 +90,54 @@ common = {
 'ENABLE_DEBUG_DYLIB':'NO', 'ENABLE_USER_SCRIPT_SANDBOXING':'YES', 'ENABLE_APP_SANDBOX':'NO',
 'LD_RUNPATH_SEARCH_PATHS':'$(inherited) @executable_path/Frameworks',
 }
-for scope in ['project','target']:
+main_bundle_id = os.environ.get('TDS_BUNDLE_IDENTIFIER', local_settings.get('Release', {}).get('PRODUCT_BUNDLE_IDENTIFIER', 'com.nkwyy56.motou'))
+dev_team = os.environ.get('TDS_DEVELOPMENT_TEAM', local_settings.get('Release', {}).get('DEVELOPMENT_TEAM'))
+ext_common = {
+'PRODUCT_NAME':'MoTouBroadcastUpload',
+'PRODUCT_BUNDLE_IDENTIFIER':f'{main_bundle_id}.BroadcastUpload',
+'SWIFT_VERSION':'5.0',
+'IPHONEOS_DEPLOYMENT_TARGET':'15.0',
+'TARGETED_DEVICE_FAMILY':'1,2',
+'SDKROOT':'iphoneos',
+'SUPPORTED_PLATFORMS':'iphoneos iphonesimulator',
+'INFOPLIST_FILE':'BroadcastUpload/Info.plist',
+'GENERATE_INFOPLIST_FILE':'NO',
+'CODE_SIGN_STYLE':'Automatic',
+'SKIP_INSTALL':'YES',
+'APPLICATION_EXTENSION_API_ONLY':'YES',
+'CLANG_ENABLE_MODULES':'YES',
+'CLANG_ENABLE_OBJC_ARC':'YES',
+'SWIFT_OPTIMIZATION_LEVEL':'-O',
+'DEBUG_INFORMATION_FORMAT':'dwarf',
+'LD_RUNPATH_SEARCH_PATHS':'$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks',
+}
+if dev_team:
+    ext_common['DEVELOPMENT_TEAM'] = dev_team
+
+for scope in ['project','target','ext']:
     configs=[]
     for name in ['Debug','Release']:
-        settings = dict(common) if scope=='target' else {'CLANG_ENABLE_MODULES':'YES'}
-        if scope=='target':
+        if scope == 'ext':
+            settings = dict(ext_common)
+            settings['SWIFT_ACTIVE_COMPILATION_CONDITIONS'] = 'DEBUG' if name == 'Debug' else ''
+        elif scope == 'target':
+            settings = dict(common)
             for key, environment in [('PRODUCT_BUNDLE_IDENTIFIER', 'TDS_BUNDLE_IDENTIFIER'),
                                      ('DEVELOPMENT_TEAM', 'TDS_DEVELOPMENT_TEAM')]:
                 value = os.environ.get(environment, local_settings.get(name, {}).get(key, settings.get(key)))
                 if value is not None: settings[key] = value
-        if scope=='target': settings.update({'SWIFT_OPTIMIZATION_LEVEL':'-O','DEBUG_INFORMATION_FORMAT':'dwarf','SWIFT_ACTIVE_COMPILATION_CONDITIONS':'DEBUG' if name=='Debug' else ''})
+            settings.update({'SWIFT_OPTIMIZATION_LEVEL':'-O','DEBUG_INFORMATION_FORMAT':'dwarf','SWIFT_ACTIVE_COMPILATION_CONDITIONS':'DEBUG' if name=='Debug' else ''})
+        else:
+            settings = {'CLANG_ENABLE_MODULES':'YES'}
         configs.append(add(scope+name, 'isa = XCBuildConfiguration; name = '+name+'; buildSettings = {'+' '.join(f'{k} = {q(v)};' for k,v in settings.items())+'};'))
     add(scope+'configs', f'isa = XCConfigurationList; buildConfigurations = ({",".join(configs)},); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release;')
-add('target',f'isa = PBXNativeTarget; name = TDSCarKit; productName = TDSCarKit; productReference = {product}; productType = "com.apple.product-type.application"; buildConfigurationList = {uid("targetconfigs")}; buildPhases = ({uid("sources")},{uid("frameworks")},{uid("resources")},); buildRules = (); dependencies = ();')
-add('project',f'isa = PBXProject; attributes = {{ LastUpgradeCheck = 1600; }}; buildConfigurationList = {uid("projectconfigs")}; compatibilityVersion = "Xcode 14.0"; developmentRegion = "zh-Hans"; knownRegions = ("zh-Hans", en, Base); mainGroup = {uid("group")}; productRefGroup = {products}; projectDirPath = ""; projectRoot = ""; targets = ({uid("target")},);')
+
+ext_target = add('ext-target', f'isa = PBXNativeTarget; name = MoTouBroadcastUpload; productName = MoTouBroadcastUpload; productReference = {ext_product}; productType = "com.apple.product-type.app-extension"; buildConfigurationList = {uid("extconfigs")}; buildPhases = ({uid("ext-sources")},{uid("ext-frameworks")},{uid("ext-resources")},); buildRules = (); dependencies = ();')
+root_proj_uid = uid('project')
+ext_proxy = add('ext-proxy', f'isa = PBXContainerItemProxy; containerPortal = {root_proj_uid}; proxyType = 1; remoteGlobalIDString = {ext_target}; remoteInfo = MoTouBroadcastUpload;')
+ext_dep = add('ext-dep', f'isa = PBXTargetDependency; target = {ext_target}; targetProxy = {ext_proxy};')
+add('target',f'isa = PBXNativeTarget; name = TDSCarKit; productName = TDSCarKit; productReference = {product}; productType = "com.apple.product-type.application"; buildConfigurationList = {uid("targetconfigs")}; buildPhases = ({uid("sources")},{uid("frameworks")},{uid("resources")},{uid("embed-extensions")},); buildRules = (); dependencies = ({ext_dep},);')
+add('project',f'isa = PBXProject; attributes = {{ LastUpgradeCheck = 1600; }}; buildConfigurationList = {uid("projectconfigs")}; compatibilityVersion = "Xcode 14.0"; developmentRegion = "zh-Hans"; knownRegions = ("zh-Hans", en, Base); mainGroup = {uid("group")}; productRefGroup = {products}; projectDirPath = ""; projectRoot = ""; targets = ({uid("target")},{ext_target},);')
 (project/'project.pbxproj').write_text('// !$*UTF8*$!\n{ archiveVersion = 1; classes = {}; objectVersion = 56; objects = {\n'+'\n'.join(objects)+f'\n}}; rootObject = {uid("project")}; }}\n')
 schemes=project/'xcshareddata/xcschemes';schemes.mkdir(parents=True,exist_ok=True)
 reference=f'<BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="{uid("target")}" BuildableName="TDSCarKit.app" BlueprintName="TDSCarKit" ReferencedContainer="container:TDSCarKit.xcodeproj"/>'
