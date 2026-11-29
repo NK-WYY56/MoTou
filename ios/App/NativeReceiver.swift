@@ -34,6 +34,8 @@ final class NativeReceiver {
     private let koveEasyConn = KoveEasyConnOutput()
     private var activeOutputTransport: SiqiClusterTransport = .thinkerRide
     private var discoveryService: NetService?
+    private var loggedFeedbackCount = 0
+    private var reportedFirstFrame = false
 
     var onSiqiKoveState: ((String) -> Void)?
     var onSiqiSnapshot: ((SiqiClusterSnapshot) -> Void)?
@@ -49,6 +51,8 @@ final class NativeReceiver {
         queue.async { [weak self] in
             guard let self else { return }
             self.stopOnQueue()
+            self.loggedFeedbackCount = 0
+            self.reportedFirstFrame = false
             self.displaySize = (configuration.width, configuration.height)
 
             self.activeOutputTransport = configuration.siqiTransport
@@ -147,14 +151,28 @@ final class NativeReceiver {
                     "flags": "0x4", "model": "TDSCarKit1,1", "srcvers": "509.11", "protovers": "1.1",
                     "pi": airPlayIdentity.identifier, "pk": airPlayIdentity.signingKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()]
                 candidate.service = NWListener.Service(name: configuration.name, type: "_airplay._tcp", txtRecord: NWTXTRecord(txt))
-                candidate.serviceRegistrationUpdateHandler = { [weak self] change in self?.log("Bonjour 注册状态：\(change)") }
+                log("注册 Bonjour _airplay._tcp: name=\(configuration.name) deviceid=\(configuration.deviceID) features=\(txt["features"] ?? "") flags=0x4")
+                candidate.serviceRegistrationUpdateHandler = { [weak self] change in
+                    let desc = "\(change)"
+                    let isAdded = desc.contains("add(")
+                    let isRemoved = desc.contains("remove(")
+                    SiqiDiagnosticLogger.shared.setBonjourState(desc, ready: isAdded ? true : nil, failed: isRemoved)
+                    self?.log("Bonjour 注册状态：\(desc)")
+                }
             }
             listener = candidate
             candidate.stateUpdateHandler = { [weak self, weak candidate] state in
                 guard let self, let candidate, self.generation == generation, self.listener === candidate else { return }
                 switch state {
+                case .setup:
+                    self.log("RTSP 监听器初始化中")
+                case .waiting(let error):
+                    let errDesc = "\(error)"
+                    SiqiDiagnosticLogger.shared.setBonjourState("监听器waiting: \(errDesc)", ready: false)
+                    self.log("RTSP 监听器等待网络（请检查本地网络权限或 Wi-Fi）：\(errDesc)")
                 case .ready:
                     guard let actualPort = candidate.port?.rawValue else { self.fail("监听器未获得端口"); return }
+                    SiqiDiagnosticLogger.shared.setListenerPort(actualPort)
                     self.log("原生 RTSP 监听器已在端口 \(actualPort) 就绪")
                     let advertiseDiscovery = self.airPlayIdentity != nil
                     DispatchQueue.main.async { [weak self] in
@@ -173,7 +191,10 @@ final class NativeReceiver {
                         self.log("端口 \(port!) 已被占用，正在申请可用端口")
                         candidate.cancel(); self.listener = nil
                         self.listen(configuration: configuration, identity: identity, port: nil, onReady: onReady)
-                    } else { self.fail("监听器失败：\(error.localizedDescription)") }
+                    } else {
+                        SiqiDiagnosticLogger.shared.setBonjourState("监听器失败: \(error)", ready: false, failed: true)
+                        self.fail("监听器失败：\(error.localizedDescription)")
+                    }
                 default: break
                 }
             }
@@ -183,15 +204,26 @@ final class NativeReceiver {
                 let id = UUID(); self.connections[id] = connection
                 let state = SessionState(credentials: self.airPlayIdentity)
                 self.sessions[id] = state
-                if case .hostPort(let host, _) = connection.endpoint { state.peerAddress = "\(host)" }
+                var peerDesc = "unknown"
+                if case .hostPort(let host, let remotePort) = connection.endpoint {
+                    state.peerAddress = "\(host)"
+                    peerDesc = "\(host):\(remotePort)"
+                }
+                self.log("收到新 TCP 连接来自 \(peerDesc)（当前并发连接 \(self.connections.count)）")
                 connection.stateUpdateHandler = { [weak self, weak connection] update in
                     guard let self, let connection else { return }
                     switch update {
+                    case .waiting(let error):
+                        self.log("TCP 控制连接等待 (\(peerDesc))：\(error)")
                     case .ready:
-                        self.log("收到本机 CarPlay 控制连接")
+                        self.log("收到本机 CarPlay 控制连接 (\(peerDesc))")
+                        SiqiDiagnosticLogger.shared.mark(.rtspConnected, status: .ok, note: peerDesc)
                         DispatchQueue.main.async { [weak self] in self?.onControlConnected?() }
                         self.receive(connection, id: id, state: state, configuration: configuration, identity: identity)
-                    case .failed, .cancelled:
+                    case .failed(let error):
+                        self.log("TCP 控制连接失败 (\(peerDesc))：\(error.localizedDescription)")
+                        state.media?.stop(); self.sessions.removeValue(forKey: id); self.connections.removeValue(forKey: id)
+                    case .cancelled:
                         state.media?.stop(); self.sessions.removeValue(forKey: id); self.connections.removeValue(forKey: id)
                     default: break
                     }
@@ -357,9 +389,14 @@ final class NativeReceiver {
                         }
                     }
                 }
-                if complete || error != nil { connection.cancel(); self.connections.removeValue(forKey: id) }
+                if complete || error != nil {
+                    if let error { self.log("RTSP 接收结束 error=\(error.localizedDescription)") }
+                    else if complete { self.log("RTSP 对端已关闭连接 (EOF)") }
+                    connection.cancel(); self.connections.removeValue(forKey: id)
+                }
                 else { self.receive(connection, id: id, state: state, configuration: configuration, identity: identity) }
             } catch {
+                SiqiDiagnosticLogger.shared.setRTSPStep("控制连接异常: \(error)", failed: true)
                 self.log("控制连接被拒绝：\(error)"); connection.cancel(); self.connections.removeValue(forKey: id)
             }
         }
@@ -367,7 +404,18 @@ final class NativeReceiver {
 
     private func respond(_ request: RTSPRequest, state: SessionState, configuration: ReceiverConfiguration,
                          identity: AccessoryIdentity) throws -> RTSPResponse {
-        switch (request.method, request.target.components(separatedBy: "?")[0]) {
+        let targetPath = request.target.components(separatedBy: "?")[0]
+        let isFeedback = (request.method == "POST" && targetPath == "/feedback")
+        if isFeedback {
+            loggedFeedbackCount += 1
+            if loggedFeedbackCount <= 2 {
+                log("RTSP 请求: \(request.method) \(targetPath) body=\(request.body.count)B (后续同类心跳省略)")
+            }
+        } else {
+            SiqiDiagnosticLogger.shared.setRTSPStep("\(request.method) \(targetPath)")
+            log("RTSP 请求: \(request.method) \(targetPath) body=\(request.body.count)B")
+        }
+        switch (request.method, targetPath) {
         case ("OPTIONS", _): return RTSPResponse()
         case ("SETUP", _):
             guard state.cipher != nil, state.authenticated, let secret = state.verify?.mediaSecret else {
@@ -380,6 +428,11 @@ final class NativeReceiver {
                 if let nightMode { media.setNightMode(nightMode) }
                 media.onVideo = { [weak self] data, codec in
                     guard let self else { return }
+                    if !self.reportedFirstFrame {
+                        self.reportedFirstFrame = true
+                        SiqiDiagnosticLogger.shared.mark(.videoFirstFrame, status: .ok, note: "\(data.count)B \(codec)")
+                        self.log("已收到 CarPlay 首帧视频数据（\(data.count) 字节）")
+                    }
                     let keyframe = Self.containsRandomAccess(data, codec: codec)
                     if keyframe { self.keyframeArrived() }
                     if configuration.siqiKoveEnabled {
@@ -411,9 +464,12 @@ final class NativeReceiver {
                 }
                 state.media = media
             }
-            return RTSPResponse(body: try state.media!.setup(request.body), contentType: "application/x-apple-binary-plist")
+            let reply = try state.media!.setup(request.body)
+            log("RTSP SETUP 响应成功 body=\(reply.count)B")
+            return RTSPResponse(body: reply, contentType: "application/x-apple-binary-plist")
         case ("RECORD", _):
             guard state.media != nil else { throw ProtocolError.malformed("在 SETUP 前收到 RECORD") }
+            SiqiDiagnosticLogger.shared.mark(.rtspRecord, status: .ok, note: "RECORD已接受")
             log("已接受 CarPlay RECORD，正在等待视频")
             return RTSPResponse()
         case ("POST", "/pair-setup"):
@@ -423,7 +479,11 @@ final class NativeReceiver {
             return RTSPResponse(body: body, contentType: "application/pairing+tlv8")
         case ("POST", "/pair-verify"):
             guard state.cipher == nil, let verify = state.verify else { throw ProtocolError.malformed("pair-verify 不可用") }
-            return RTSPResponse(body: try verify.handle(request.body), contentType: "application/pairing+tlv8")
+            let body = try verify.handle(request.body)
+            if state.verify?.keys != nil {
+                SiqiDiagnosticLogger.shared.mark(.rtspVerified, status: .ok, note: "Pair-Verify")
+            }
+            return RTSPResponse(body: body, contentType: "application/pairing+tlv8")
         case ("GET", "/info"), ("POST", "/info"):
             let info = CarPlayInfo.build(configuration)
             return RTSPResponse(body: try PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0),
@@ -431,6 +491,7 @@ final class NativeReceiver {
         case ("POST", "/auth-setup"):
             let body = try MFiSAP.respond(to: request.body, identity: identity)
             state.authenticated = true
+            SiqiDiagnosticLogger.shared.mark(.rtspVerified, status: .warn, note: "MFiSAP响应已发送")
             log("已生成 MFiSAP 响应，等待 iPhone 确认")
             return RTSPResponse(body: body)
         case ("POST", "/feedback"):

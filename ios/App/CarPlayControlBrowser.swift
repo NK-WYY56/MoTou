@@ -12,7 +12,18 @@ final class CarPlayControlBrowser {
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: "_carplay-ctrl._tcp", domain: nil), using: .tcp)
         self.browser = browser
         browser.stateUpdateHandler = { [weak self] state in
-            if case .failed(let error) = state { self?.onLog?(CWL("CarPlay 控制服务发现失败：{1}", [String(describing: error.localizedDescription)])) }
+            switch state {
+            case .ready:
+                self?.onLog?("CarPlay 控制服务浏览器(_carplay-ctrl._tcp)已就绪")
+            case .waiting(let error):
+                let desc = "\(error)"
+                SiqiDiagnosticLogger.shared.setBonjourState("ctrl浏览等待: \(desc)", ready: false)
+                self?.onLog?("CarPlay 控制服务发现等待中（请确认本地网络权限）：\(desc)")
+            case .failed(let error):
+                self?.onLog?(CWL("CarPlay 控制服务发现失败：{1}", [String(describing: error.localizedDescription)]))
+            default:
+                break
+            }
         }
         browser.browseResultsChangedHandler = { [weak self] results, _ in
             self?.onLog?(CWL("发现 {1} 个 CarPlay 控制服务", [String(describing: results.count)]))

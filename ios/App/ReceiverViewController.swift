@@ -108,7 +108,8 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
 
     var isCarPlayRunning: Bool { running || waitingForNetwork }
     var isMFiIdentityLoaded: Bool { identity != nil }
-    var currentLogLines: [String] { lines }
+    var activeWiFiSSID: String { clusterWiFiSSID }
+    var currentLogLines: [String] { SiqiDiagnosticLogger.shared.allLines() }
     var lastControllerActionText: String? { controllerSnapshot.lastActionSummary }
 
     // UI elements
@@ -186,9 +187,15 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             }
         }
 
-        wifiPathMonitor.pathUpdateHandler = { [weak self] _ in
+        wifiPathMonitor.pathUpdateHandler = { [weak self] path in
             DispatchQueue.main.async {
                 guard let self else { return }
+                let ifaceNames = path.availableInterfaces.map { "\($0.name)(\($0.type.diagName))" }.joined(separator: ",")
+                let en0IP = ReceiverConfiguration.wifiIPv4Address() ?? "nil"
+                let cellUp = path.availableInterfaces.contains { $0.type == .cellular }
+                let pathDesc = "status=\(path.status) en0=\(en0IP) expensive=\(path.isExpensive) constrained=\(path.isConstrained) ifaces=[\(ifaceNames)]"
+                SiqiDiagnosticLogger.shared.setNWPathSummary(pathDesc, cellUp: cellUp)
+                SiqiDiagnosticLogger.shared.record("NWPath 变化: \(pathDesc)", category: "NET")
                 if ReceiverConfiguration.wifiIPv4Address() == nil {
                     self.manualStopSuppressesAutoStart = false
                 }
@@ -525,6 +532,13 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         receiver.onSiqiSnapshot = { [weak self] snapshot in
             guard let self else { return }
             self.clusterSnapshot = snapshot
+            if snapshot.controlConnected || snapshot.videoActive {
+                SiqiDiagnosticLogger.shared.mark(
+                    .clusterConnected,
+                    status: .ok,
+                    note: "ctrl=\(snapshot.controlConnected ? 1 : 0) vid=\(snapshot.videoActive ? 1 : 0)"
+                )
+            }
             self.refreshClusterCard()
             self.refreshHeaderAndCarPlayCard()
         }
@@ -577,10 +591,12 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         }
         sameDevice.onFinished = { [weak self] message in
             guard let self else { return }
+            let report = SiqiDiagnosticLogger.shared.analyze()
+            self.log("自动诊断结论：\(report.headline)")
             self.stop()
             self.sessionTitleLabel.text = message
             self.sessionTitleLabel.textColor = SiqiStyle.danger
-            self.sessionDescLabel.text = "请核对上方仪表 Wi-Fi 名称是否与系统当前已连接热点完全一致（可进「设置 › 查看运行日志」排查）。"
+            self.sessionDescLabel.text = "诊断提示：\(report.headline)\n可进「设置 › 诊断日志与分析」查看原因并导出日志发给作者排查。"
         }
 
         handlebar.onLog = { [weak self] in self?.log($0) }
@@ -602,13 +618,16 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         do {
             if let keychainIdentity = try? AccessoryIdentityStore.load() {
                 identity = keychainIdentity
+                SiqiDiagnosticLogger.shared.mark(.mfiReady, status: .ok, note: "Keychain")
                 log("已从 Keychain 载入 MFi 身份，ECDSA 自检通过")
             } else {
                 identity = try AccessoryIdentityStore.loadFromBundle()
+                SiqiDiagnosticLogger.shared.mark(.mfiReady, status: .ok, note: "内置资源")
                 log("已从内置资源载入 MFi 身份，ECDSA 自检通过")
             }
         } catch {
             identity = nil
+            SiqiDiagnosticLogger.shared.mark(.mfiReady, status: .fail, note: error.localizedDescription)
             log("MFi 身份载入失败：\(error.localizedDescription)")
         }
     }
@@ -1247,6 +1266,30 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         }
 
         let pwdLabel = password.isEmpty ? "开放网络(无密码)" : (password == Self.defaultSiqiPassword ? "默认密码 12345678" : "自定义密码")
+        SiqiDiagnosticLogger.shared.beginSession(
+            presetTitle: selectedBikePreset.title,
+            ssid: ssid,
+            address: address,
+            passwordSummary: pwdLabel,
+            channel: channel
+        )
+        NEHotspotNetwork.fetchCurrent { [weak self] network in
+            guard let self else { return }
+            let msg: String
+            if let network {
+                let sys = network.ssid
+                if sys == ssid {
+                    msg = "系统读取当前 Wi-Fi SSID=「\(sys)」BSSID=\(network.bssid)（与配置一致）"
+                } else {
+                    msg = "⚠️ 系统读取当前 Wi-Fi SSID=「\(sys)」(len=\(sys.utf8.count)) vs 填写「\(ssid)」(len=\(ssid.utf8.count))"
+                }
+            } else {
+                msg = "NEHotspotNetwork.fetchCurrent 返回 nil（若热点名确定无误可忽略）"
+            }
+            DispatchQueue.main.async {
+                self.log(msg)
+            }
+        }
         log("使用仪表热点「\(ssid)」启动本机 CarPlay（地址 \(address)，\(pwdLabel)，信道 \(channel)，推流 \(plan.streamWidth)×\(plan.streamHeight)）")
 
         liveCanvasSize = (plan.carPlayWidth, plan.carPlayHeight)
@@ -1266,6 +1309,12 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         localStartupID = startupID
         receiver.onListening = { [weak self] port in
             guard let self, self.running, self.localStartupID == startupID else { return }
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let probe = SiqiDiagnosticLogger.shared.probeLocalNetworkSelfTest(localAddress: address)
+                DispatchQueue.main.async {
+                    self?.log("本地网络环回探测(\(address)): \(probe)")
+                }
+            }
             var live = config
             live.port = port
             self.controlBrowser.start()
@@ -1459,6 +1508,14 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         wifiSSIDField.text = clusterWiFiSSID
         updateWiFiSpaceWarning(for: clusterWiFiSSID)
         refreshAllUI()
+    }
+
+    func runDiagnosticSelfCheck(completion: @escaping () -> Void) {
+        SiqiDiagnosticLogger.shared.runEnvironmentSelfCheck(
+            currentSSID: clusterWiFiSSID,
+            mfiLoaded: identity != nil,
+            completion: completion
+        )
     }
 
     private func openWiFiPresetsFromHome() {
@@ -1777,9 +1834,10 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     }
 
     private func log(_ message: String) {
+        SiqiDiagnosticLogger.shared.record(message)
         let ts = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
         lines.append("\(ts)  \(message)")
-        if lines.count > 200 { lines.removeFirst(lines.count - 200) }
+        if lines.count > 2000 { lines.removeFirst(lines.count - 2000) }
         NSLog("[MoTou] %@", message)
     }
 
@@ -1810,4 +1868,16 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             text.draw(at: CGPoint(x: (size.width - textSize.width) / 2, y: (size.height - textSize.height) / 2), withAttributes: attrs)
         }
     }()
+}
+
+private extension NWInterface.InterfaceType {
+    var diagName: String {
+        switch self {
+        case .wifi: return "wifi"
+        case .cellular: return "cell"
+        case .wiredEthernet: return "eth"
+        case .loopback: return "lo"
+        default: return "other"
+        }
+    }
 }

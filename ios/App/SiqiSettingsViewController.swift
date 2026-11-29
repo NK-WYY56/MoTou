@@ -5,6 +5,7 @@ import UIKit
 protocol SiqiSettingsDelegate: AnyObject {
     var isCarPlayRunning: Bool { get }
     var isMFiIdentityLoaded: Bool { get }
+    var activeWiFiSSID: String { get }
     var selectedBikePreset: SiqiBikePreset { get set }
     var customDisplayProfile: SiqiCustomDisplayProfile { get set }
     var koveTargetIP: String { get set }
@@ -25,6 +26,7 @@ protocol SiqiSettingsDelegate: AnyObject {
     func showGuideSheet(from presenter: UIViewController)
     func showFirstLaunchGuide(from presenter: UIViewController, firstLaunch: Bool)
     func didUpdateWiFiPresets()
+    func runDiagnosticSelfCheck(completion: @escaping () -> Void)
 }
 
 /// Unified settings screen mirroring Android 摩投 SettingsActivity:
@@ -143,12 +145,26 @@ final class SiqiSettingsViewController: UIViewController {
         card.stack.spacing = 10
         card.stack.addArrangedSubview(SiqiStyle.makeKicker("仪表画面参数"))
 
-        // 车型仪表预设：点击进入二级菜单切换（凯越 450RR / 自定义分辨率）
+        // 车型仪表预设：原生悬浮弹出菜单切换（带勾选 ✓）
         card.stack.addArrangedSubview(SiqiStyle.makeSectionTitle("车型仪表预设"))
-        bikePresetMenuButton.contentHorizontalAlignment = .fill
-        bikePresetMenuButton.addAction(UIAction { [weak self] _ in
-            self?.openBikePresetSubmenu()
-        }, for: .touchUpInside)
+        bikePresetMenuButton.contentHorizontalAlignment = .leading
+        bikePresetMenuButton.contentEdgeInsets = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 38)
+        bikePresetMenuButton.showsMenuAsPrimaryAction = true
+        if #available(iOS 16.0, *) {
+            bikePresetMenuButton.preferredMenuElementOrder = .fixed
+        }
+        let chevron = UIImageView(image: UIImage(
+            systemName: "chevron.up.chevron.down",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        ))
+        chevron.tintColor = SiqiStyle.textSecondary
+        chevron.isUserInteractionEnabled = false
+        chevron.translatesAutoresizingMaskIntoConstraints = false
+        bikePresetMenuButton.addSubview(chevron)
+        NSLayoutConstraint.activate([
+            chevron.trailingAnchor.constraint(equalTo: bikePresetMenuButton.trailingAnchor, constant: -14),
+            chevron.centerYAnchor.constraint(equalTo: bikePresetMenuButton.centerYAnchor)
+        ])
         card.stack.addArrangedSubview(bikePresetMenuButton)
         card.stack.addArrangedSubview(bikeDescLabel)
 
@@ -312,10 +328,19 @@ final class SiqiSettingsViewController: UIViewController {
             self?.showSimpleAlert(title: "已刷新仪表画面", message: "已向 CarPlay 与思骑仪表请求即时 IDR 关键帧。")
         }, for: .touchUpInside)
 
-        let logBtn = SiqiButton(title: "查看运行日志", variant: .secondary, fontSize: 13, height: 42)
+        let logBtn = SiqiButton(title: "诊断日志与分析", variant: .secondary, fontSize: 13, height: 42)
         logBtn.addAction(UIAction { [weak self] _ in
             guard let self else { return }
-            let vc = SiqiLogViewController(linesProvider: { [weak self] in self?.delegate?.currentLogLines ?? [] })
+            let vc = SiqiLogViewController(
+                linesProvider: { [weak self] in self?.delegate?.currentLogLines ?? SiqiDiagnosticLogger.shared.allLines() },
+                selfCheckAction: { [weak self] done in
+                    if let d = self?.delegate {
+                        d.runDiagnosticSelfCheck(completion: done)
+                    } else {
+                        SiqiDiagnosticLogger.shared.runEnvironmentSelfCheck(currentSSID: "", mfiLoaded: false, completion: done)
+                    }
+                }
+            )
             self.navigationController?.pushViewController(vc, animated: true)
         }, for: .touchUpInside)
         card.stack.addArrangedSubview(horizontalRow([refreshBtn, logBtn], spacing: 10))
@@ -402,7 +427,7 @@ final class SiqiSettingsViewController: UIViewController {
 
     private func refreshState() {
         guard let d = delegate else { return }
-        bikePresetMenuButton.setTitle("当前车型：\(d.selectedBikePreset.title)   ›", for: .normal)
+        rebuildBikePresetMenu()
         bikeDescLabel.text = d.selectedBikePreset.description
         koveNetworkConfigButton.isHidden = (d.selectedBikePreset.transport == .thinkerRide)
         let netTitle = d.selectedBikePreset.transport == .easyConn
@@ -522,13 +547,20 @@ final class SiqiSettingsViewController: UIViewController {
         present(alert, animated: true)
     }
 
-    private func openBikePresetSubmenu() {
-        guard let d = delegate else { return }
-        let vc = SiqiBikePresetPickerViewController(selected: d.selectedBikePreset) { [weak self] chosen in
-            self?.delegate?.selectedBikePreset = chosen
-            self?.refreshState()
+    private func rebuildBikePresetMenu() {
+        let current = delegate?.selectedBikePreset ?? .kove450RR
+        bikePresetMenuButton.setTitle("当前车型：\(current.title)", for: .normal)
+        let actions = SiqiBikePreset.allCases.map { preset in
+            UIAction(
+                title: preset.title,
+                state: preset == current ? .on : .off
+            ) { [weak self] _ in
+                UISelectionFeedbackGenerator().selectionChanged()
+                self?.delegate?.selectedBikePreset = preset
+                self?.refreshState()
+            }
         }
-        navigationController?.pushViewController(vc, animated: true)
+        bikePresetMenuButton.menu = UIMenu(title: "", children: actions)
     }
 
     private func openWiFiPresetsManager() {
@@ -618,95 +650,6 @@ final class SiqiSettingsViewController: UIViewController {
         let view = UIView()
         view.heightAnchor.constraint(equalToConstant: height).isActive = true
         return view
-    }
-}
-
-/// 二级菜单：车型仪表预设选择页（目前仅保留思骑出行 / 凯越 450RR，后期在此扩展更多思骑车型）。
-final class SiqiBikePresetPickerViewController: UIViewController {
-    private var selected: SiqiBikePreset
-    private let onSelect: (SiqiBikePreset) -> Void
-
-    init(selected: SiqiBikePreset, onSelect: @escaping (SiqiBikePreset) -> Void) {
-        self.selected = selected
-        self.onSelect = onSelect
-        super.init(nibName: nil, bundle: nil)
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = SiqiStyle.windowBackground
-
-        let scroll = UIScrollView()
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.alwaysBounceVertical = true
-        view.addSubview(scroll)
-
-        let stack = UIStackView()
-        stack.axis = .vertical
-        stack.spacing = 14
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        scroll.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-
-            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 16),
-            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -28),
-            stack.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor, constant: 18),
-            stack.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor, constant: -18)
-        ])
-
-        let backBtn = SiqiButton(title: "‹ 返回", variant: .secondary, fontSize: 14, height: 40)
-        backBtn.setContentHuggingPriority(.required, for: .horizontal)
-        backBtn.addAction(UIAction { [weak self] _ in
-            self?.navigationController?.popViewController(animated: true)
-        }, for: .touchUpInside)
-
-        let titleLabel = UILabel()
-        titleLabel.text = "车型仪表预设"
-        titleLabel.font = .systemFont(ofSize: 21, weight: .bold)
-        titleLabel.textColor = SiqiStyle.textPrimary
-
-        let bar = UIStackView(arrangedSubviews: [backBtn, titleLabel, UIView()])
-        bar.spacing = 14
-        bar.alignment = .center
-        stack.addArrangedSubview(bar)
-
-        let listCard = SiqiCardView()
-        listCard.stack.spacing = 10
-        listCard.stack.addArrangedSubview(SiqiStyle.makeKicker("已适配凯越 / 思骑车型"))
-
-        for preset in SiqiBikePreset.allCases {
-            let isSelected = preset == selected
-            let btn = SiqiButton(
-                title: (isSelected ? "✓ " : "") + preset.title,
-                variant: .segmented(selected: isSelected),
-                fontSize: 14,
-                height: 46
-            )
-            btn.addAction(UIAction { [weak self] _ in
-                self?.selected = preset
-                self?.onSelect(preset)
-                self?.navigationController?.popViewController(animated: true)
-            }, for: .touchUpInside)
-            listCard.stack.addArrangedSubview(btn)
-            listCard.stack.addArrangedSubview(SiqiStyle.makeSecondaryLabel(preset.description, size: 12))
-        }
-        stack.addArrangedSubview(listCard)
-
-        let futureCard = SiqiCardView()
-        futureCard.stack.spacing = 6
-        futureCard.stack.addArrangedSubview(SiqiStyle.makeKicker("后续车型扩展"))
-        futureCard.stack.addArrangedSubview(SiqiStyle.makeSecondaryLabel(
-            "已区分内置「凯越 450RR（思骑仪表）」与「凯越 450RR（亿联仪表）」，以及 450 Rally、800X（竖屏）、625X（Yunmo）、官方 Erya 与「自定义分辨率」。如需手动微调分辨率并导出实测参数，请返回上一页点「手动调节分辨率 / 保存与导出」。",
-            size: 13
-        ))
-        stack.addArrangedSubview(futureCard)
     }
 }
 
@@ -1042,13 +985,28 @@ final class SiqiResolutionTunerViewController: UIViewController {
     }
 }
 
-/// Runtime log viewer in matching SiqiStyle.
+/// 诊断日志、阶段分析与一键导出（专注定位 iOS 16 连接阻断点）。
 final class SiqiLogViewController: UIViewController {
     private let linesProvider: () -> [String]
-    private let textView = UITextView()
+    private let selfCheckAction: ((@escaping () -> Void) -> Void)?
 
-    init(linesProvider: @escaping () -> [String]) {
+    private let envSummaryLabel = SiqiStyle.makeSecondaryLabel("", size: 11)
+    private let milestoneLabel = UILabel()
+    private let diagHeadlineLabel = UILabel()
+    private let diagDetailsLabel = SiqiStyle.makeSecondaryLabel("", size: 12)
+    private let diagScrollView = UIScrollView()
+    private let selfCheckBtn = SiqiButton(title: "本机环境自检", variant: .primary, fontSize: 12, height: 36)
+    private let clearBtn = SiqiButton(title: "清空日志", variant: .secondary, fontSize: 12, height: 36)
+    private let textView = UITextView()
+    private var refreshTimer: Timer?
+    private var lastLineCount = -1
+
+    init(
+        linesProvider: @escaping () -> [String],
+        selfCheckAction: ((@escaping () -> Void) -> Void)? = nil
+    ) {
         self.linesProvider = linesProvider
+        self.selfCheckAction = selfCheckAction
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -1065,51 +1023,182 @@ final class SiqiLogViewController: UIViewController {
         }, for: .touchUpInside)
 
         let titleLabel = UILabel()
-        titleLabel.text = "运行日志"
-        titleLabel.font = .systemFont(ofSize: 21, weight: .bold)
+        titleLabel.text = "诊断分析"
+        titleLabel.font = .systemFont(ofSize: 20, weight: .bold)
         titleLabel.textColor = SiqiStyle.textPrimary
 
         let copyBtn = SiqiButton(title: "复制", variant: .secondary, fontSize: 13, height: 40)
         copyBtn.setContentHuggingPriority(.required, for: .horizontal)
-        copyBtn.addAction(UIAction { [weak self] _ in
-            UIPasteboard.general.string = self?.textView.text ?? ""
-            copyBtn.setTitle("已复制", for: .normal)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copyBtn.setTitle("复制", for: .normal) }
+        copyBtn.addAction(UIAction { [weak copyBtn] _ in
+            UIPasteboard.general.string = SiqiDiagnosticLogger.shared.buildExportReport()
+            copyBtn?.setTitle("已复制", for: .normal)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copyBtn?.setTitle("复制", for: .normal) }
         }, for: .touchUpInside)
 
-        let bar = UIStackView(arrangedSubviews: [backBtn, titleLabel, UIView(), copyBtn])
-        bar.spacing = 12
+        let exportBtn = SiqiButton(title: "导出", variant: .primary, fontSize: 13, height: 40)
+        exportBtn.setContentHuggingPriority(.required, for: .horizontal)
+        exportBtn.addAction(UIAction { [weak self, weak exportBtn] _ in
+            guard let self, let exportBtn else { return }
+            self.exportReport(sourceView: exportBtn)
+        }, for: .touchUpInside)
+
+        let bar = UIStackView(arrangedSubviews: [backBtn, titleLabel, UIView(), copyBtn, exportBtn])
+        bar.spacing = 8
         bar.alignment = .center
         bar.translatesAutoresizingMaskIntoConstraints = false
+
+        let summaryCard = SiqiCardView()
+        summaryCard.translatesAutoresizingMaskIntoConstraints = false
+        summaryCard.stack.spacing = 6
+        summaryCard.stack.addArrangedSubview(envSummaryLabel)
+
+        milestoneLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .medium)
+        milestoneLabel.textColor = SiqiStyle.textSecondary
+        milestoneLabel.numberOfLines = 0
+        summaryCard.stack.addArrangedSubview(milestoneLabel)
+
+        diagHeadlineLabel.font = .systemFont(ofSize: 13.5, weight: .bold)
+        diagHeadlineLabel.numberOfLines = 0
+        summaryCard.stack.addArrangedSubview(diagHeadlineLabel)
+
+        diagDetailsLabel.numberOfLines = 0
+        diagScrollView.translatesAutoresizingMaskIntoConstraints = false
+        diagScrollView.alwaysBounceVertical = false
+        diagDetailsLabel.translatesAutoresizingMaskIntoConstraints = false
+        diagScrollView.addSubview(diagDetailsLabel)
+        NSLayoutConstraint.activate([
+            diagDetailsLabel.topAnchor.constraint(equalTo: diagScrollView.contentLayoutGuide.topAnchor),
+            diagDetailsLabel.bottomAnchor.constraint(equalTo: diagScrollView.contentLayoutGuide.bottomAnchor),
+            diagDetailsLabel.leadingAnchor.constraint(equalTo: diagScrollView.contentLayoutGuide.leadingAnchor),
+            diagDetailsLabel.trailingAnchor.constraint(equalTo: diagScrollView.contentLayoutGuide.trailingAnchor),
+            diagDetailsLabel.widthAnchor.constraint(equalTo: diagScrollView.frameLayoutGuide.widthAnchor),
+            diagScrollView.heightAnchor.constraint(lessThanOrEqualToConstant: 120)
+        ])
+        summaryCard.stack.addArrangedSubview(diagScrollView)
+
+        selfCheckBtn.addAction(UIAction { [weak self] _ in
+            self?.runSelfCheck()
+        }, for: .touchUpInside)
+        clearBtn.addAction(UIAction { [weak self] _ in
+            SiqiDiagnosticLogger.shared.clearLogs()
+            self?.lastLineCount = -1
+            self?.refreshDiagnostics(scrollToBottom: true)
+        }, for: .touchUpInside)
+        let actionRow = UIStackView(arrangedSubviews: [selfCheckBtn, clearBtn])
+        actionRow.axis = .horizontal
+        actionRow.distribution = .fillEqually
+        actionRow.spacing = 8
+        summaryCard.stack.addArrangedSubview(actionRow)
 
         let card = SiqiCardView()
         card.translatesAutoresizingMaskIntoConstraints = false
         textView.isEditable = false
         textView.backgroundColor = .clear
         textView.textColor = SiqiStyle.textPrimary
-        textView.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        textView.text = linesProvider().joined(separator: "\n")
+        textView.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
         card.stack.addArrangedSubview(textView)
 
         view.addSubview(bar)
+        view.addSubview(summaryCard)
         view.addSubview(card)
         NSLayoutConstraint.activate([
-            bar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 14),
-            bar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 18),
-            bar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -18),
+            bar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            bar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            bar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
 
-            card.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 14),
-            card.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 18),
-            card.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -18),
-            card.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16)
+            summaryCard.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 10),
+            summaryCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            summaryCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+
+            card.topAnchor.constraint(equalTo: summaryCard.bottomAnchor, constant: 10),
+            card.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            card.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            card.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14)
         ])
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        textView.text = linesProvider().joined(separator: "\n")
-        if !textView.text.isEmpty {
-            textView.scrollRangeToVisible(NSRange(location: textView.text.utf16.count - 1, length: 1))
+        refreshDiagnostics(scrollToBottom: true)
+        startTimer()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+    }
+
+    private func startTimer() {
+        refreshTimer?.invalidate()
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.refreshDiagnostics(scrollToBottom: false)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        refreshTimer = timer
+    }
+
+    private func runSelfCheck() {
+        selfCheckBtn.isEnabled = false
+        selfCheckBtn.setTitle("正在自检…", for: .normal)
+        let done: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.selfCheckBtn.isEnabled = true
+            self.selfCheckBtn.setTitle("本机环境自检", for: .normal)
+            self.lastLineCount = -1
+            self.refreshDiagnostics(scrollToBottom: true)
+        }
+        if let selfCheckAction {
+            selfCheckAction(done)
+        } else {
+            SiqiDiagnosticLogger.shared.runEnvironmentSelfCheck(currentSSID: "", mfiLoaded: false, completion: done)
+        }
+    }
+
+    private func exportReport(sourceView: UIView) {
+        do {
+            let fileURL = try SiqiDiagnosticLogger.shared.writeExportFile()
+            let activity = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+            if let pop = activity.popoverPresentationController {
+                pop.sourceView = sourceView
+                pop.sourceRect = sourceView.bounds
+            }
+            present(activity, animated: true)
+        } catch {
+            UIPasteboard.general.string = SiqiDiagnosticLogger.shared.buildExportReport()
+            let alert = UIAlertController(
+                title: "已复制到剪贴板",
+                message: "生成日志文件失败(\(error.localizedDescription))，已将完整诊断报告复制到剪贴板。",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "确定", style: .default))
+            present(alert, animated: true)
+        }
+    }
+
+    private func refreshDiagnostics(scrollToBottom: Bool) {
+        envSummaryLabel.text = SiqiDiagnosticLogger.shared.quickHeaderSummary()
+        let report = SiqiDiagnosticLogger.shared.analyze()
+        milestoneLabel.text = report.stageSummary
+        diagHeadlineLabel.text = report.headline
+        switch report.severity {
+        case .ok: diagHeadlineLabel.textColor = SiqiStyle.success
+        case .warning: diagHeadlineLabel.textColor = SiqiStyle.warning
+        case .error: diagHeadlineLabel.textColor = SiqiStyle.danger
+        }
+        var bullets: [String] = report.likelyCauses.map { "• 原因：\($0)" }
+        bullets.append(contentsOf: report.suggestions.map { "→ 建议：\($0)" })
+        diagDetailsLabel.text = bullets.joined(separator: "\n")
+
+        let currentLines = linesProvider()
+        if currentLines.count != lastLineCount {
+            lastLineCount = currentLines.count
+            textView.text = currentLines.isEmpty
+                ? "暂无日志。请点上方「本机环境自检」，或返回主页点击「启动无线 CarPlay」后再来查看分析与导出。"
+                : currentLines.joined(separator: "\n")
+            if scrollToBottom && !textView.text.isEmpty {
+                textView.scrollRangeToVisible(NSRange(location: max(0, textView.text.utf16.count - 1), length: 1))
+            }
         }
     }
 }
