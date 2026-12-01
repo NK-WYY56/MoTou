@@ -83,6 +83,11 @@ public class ResolutionTunerActivity extends Activity {
 
         profile = DiPlayConfigOptimizer.loadCustomProfile(this);
         initViews();
+        DiPlayConfigOptimizer.BikePresetSpec activeProto = DiPlayConfigOptimizer.getActivePresetSpec(this);
+        TextView tvKickerTemplates = findViewById(R.id.tv_kicker_templates);
+        if (tvKickerTemplates != null) {
+            tvKickerTemplates.setText("快捷模板（保留当前协议：" + activeProto.title + "）");
+        }
         buildTemplateButtons();
         buildStepperRows();
         bindActions();
@@ -395,11 +400,12 @@ public class ResolutionTunerActivity extends Activity {
         readFieldsIntoProfile();
         syncFieldsFromProfile();
         DiPlayConfigOptimizer.saveCustomProfile(this, profile);
-        DiPlayConfigOptimizer.setBikeModelPreset(this, DiPlayConfigOptimizer.MODEL_CUSTOM);
+        DiPlayConfigOptimizer.setCustomResolutionEnabled(this, true);
+        final DiPlayConfigOptimizer.BikePresetSpec activeSpec = DiPlayConfigOptimizer.getActivePresetSpec(this);
 
         final boolean sessionRunning = SiQiRelayBridge.hasSession();
         btnSaveApply.setEnabled(false);
-        tvStatus.setText("正在保存「" + profile.bikeName + "」并同步推流分辨率...");
+        tvStatus.setText("正在保存「" + profile.bikeName + "」（保留协议：" + activeSpec.title + "）...");
         tvStatus.setTextColor(palette.accent);
 
         worker.execute(() -> {
@@ -410,11 +416,11 @@ public class ResolutionTunerActivity extends Activity {
                 btnSaveApply.setEnabled(true);
                 if (ok) {
                     tvStatus.setText(sessionRunning
-                            ? "已保存并切为自定义预设「" + profile.bikeName + "」，正在重连生效。"
-                            : "已保存并启用自定义预设「" + profile.bikeName + "」，连接仪表后立即生效。");
+                            ? "已保存「" + profile.bikeName + "」并保留协议「" + activeSpec.title + "」，正在重连生效。"
+                            : "已保存「" + profile.bikeName + "」并保留协议「" + activeSpec.title + "」，连接仪表后立即生效。");
                     tvStatus.setTextColor(palette.success);
-                    Toast.makeText(this, "已应用自定义分辨率 " + profile.streamWidth + "×" + profile.streamHeight,
-                            Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, "已应用自定义分辨率 " + profile.streamWidth + "×" + profile.streamHeight
+                            + "（" + activeSpec.title + "）", Toast.LENGTH_SHORT).show();
                 } else {
                     tvStatus.setText("写入参数失败，请重试。");
                     tvStatus.setTextColor(palette.danger);
@@ -427,7 +433,8 @@ public class ResolutionTunerActivity extends Activity {
         readFieldsIntoProfile();
         syncFieldsFromProfile();
         DiPlayConfigOptimizer.saveCustomProfile(this, profile);
-        String report = profile.exportReport();
+        String protocolTitle = DiPlayConfigOptimizer.getActivePresetSpec(this).title;
+        String report = profile.exportReport(protocolTitle);
 
         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         if (cm != null) {

@@ -49,15 +49,21 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     private var shownProjectionPromptForSession = false
     private var lines: [String] = []
 
-    // Persisted settings (Kove 450RR / Rally / 800X / 625X / Erya + custom resolution tuner)
-    var lastBuiltInBikePreset: SiqiBikePreset = .kove450RR
+    // Persisted settings (Kove 450RR / Rally / 800X / 625X / Erya + orthogonal custom resolution override)
     var selectedBikePreset: SiqiBikePreset = .kove450RR {
         didSet {
-            UserDefaults.standard.set(selectedBikePreset.rawValue, forKey: "siqiBikePreset")
-            if selectedBikePreset != .custom {
-                lastBuiltInBikePreset = selectedBikePreset
-                UserDefaults.standard.set(selectedBikePreset.rawValue, forKey: "siqiLastBuiltInBikePreset")
+            let safePreset: SiqiBikePreset = (selectedBikePreset == .custom) ? .kove450RR : selectedBikePreset
+            if safePreset != selectedBikePreset {
+                selectedBikePreset = safePreset
+                return
             }
+            UserDefaults.standard.set(safePreset.rawValue, forKey: "siqiBikePreset")
+            UserDefaults.standard.set(safePreset.rawValue, forKey: "siqiLastBuiltInBikePreset")
+        }
+    }
+    var isCustomResolutionEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(isCustomResolutionEnabled, forKey: "siqiCustomResolutionEnabledV1")
         }
     }
     var isPhoneMirrorMode: Bool = false {
@@ -65,6 +71,12 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     }
     var customDisplayProfile: SiqiCustomDisplayProfile = SiqiCustomDisplayProfile.loadSaved() {
         didSet { customDisplayProfile.save() }
+    }
+
+    private var activePresetShortSummary: String {
+        isCustomResolutionEnabled
+            ? "\(selectedBikePreset.shortTitle) + 自定义分辨率"
+            : selectedBikePreset.shortTitle
     }
     var koveTargetIP: String = "192.168.4.1" {
         didSet { UserDefaults.standard.set(koveTargetIP, forKey: "koveTargetIP") }
@@ -260,15 +272,28 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
 
     private func loadPersistedSettings() {
         let d = UserDefaults.standard
+        let fallbackBuiltIn: SiqiBikePreset
         if let rawLastBuiltIn = d.object(forKey: "siqiLastBuiltInBikePreset") as? Int,
            let lastBuiltIn = SiqiBikePreset(rawValue: rawLastBuiltIn),
            lastBuiltIn != .custom {
-            lastBuiltInBikePreset = lastBuiltIn
+            fallbackBuiltIn = lastBuiltIn
+        } else {
+            fallbackBuiltIn = .kove450RR
         }
+        var customEnabled = d.object(forKey: "siqiCustomResolutionEnabledV1") as? Bool
         if let rawBike = d.object(forKey: "siqiBikePreset") as? Int,
            let bike = SiqiBikePreset(rawValue: rawBike) {
-            selectedBikePreset = bike
+            if bike == .custom {
+                // Migrate legacy `.custom` preset into orthogonal protocol + custom resolution toggle.
+                selectedBikePreset = fallbackBuiltIn
+                if customEnabled == nil { customEnabled = true }
+            } else {
+                selectedBikePreset = bike
+            }
+        } else {
+            selectedBikePreset = fallbackBuiltIn
         }
+        isCustomResolutionEnabled = customEnabled ?? false
         isPhoneMirrorMode = d.bool(forKey: "motouPhoneMirrorModeV1")
         if let rawIcon = d.object(forKey: "siqiIconSizePresetV2") as? Int,
            let preset = SiqiIconSizePreset(rawValue: rawIcon) {
@@ -821,7 +846,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
                 sessionTitleLabel.text = mirrorBroadcastActive ? "手机屏幕镜像正在推流到仪表" : "本地镜像接收已开启，请点下方屏幕直播按钮"
                 sessionTitleLabel.textColor = mirrorBroadcastActive ? SiqiStyle.success : SiqiStyle.warning
                 sessionDescLabel.text = mirrorBroadcastActive
-                    ? "当前画面按「\(selectedBikePreset.shortTitle)」实时同步，切回高德/百度地图即可使用。"
+                    ? "当前画面按「\(activePresetShortSummary)」实时同步，切回高德/百度地图即可使用。"
                     : "点击上方系统圆圈按钮，在列表选择「摩投镜像 → 开始直播」即可投送整个手机屏幕。"
                 startButton.isEnabled = true
                 startButton.setTitle("停止手机镜像", for: .normal)
@@ -830,7 +855,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
                 headerStatusChip.apply(text: "镜像就绪", color: SiqiStyle.success)
                 sessionTitleLabel.text = "手机整屏镜像就绪（高德/任意 App）"
                 sessionTitleLabel.textColor = SiqiStyle.textPrimary
-                sessionDescLabel.text = "连上仪表 Wi-Fi 后点下方按钮，按「\(selectedBikePreset.shortTitle)」把整个 iPhone 屏幕镜像到仪表。"
+                sessionDescLabel.text = "连上仪表 Wi-Fi 后点下方按钮，按「\(activePresetShortSummary)」把整个 iPhone 屏幕镜像到仪表。"
                 startButton.isEnabled = true
                 startButton.setTitle("开启镜像接收", for: .normal)
                 startButton.apply(variant: .primary)
@@ -865,7 +890,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             sessionTitleLabel.text = clusterSnapshot.videoActive ? "CarPlay 正在向仪表投屏" : "本机 CarPlay 已启动"
             sessionTitleLabel.textColor = SiqiStyle.success
             sessionDescLabel.text = isKeepAliveEnabled
-                ? "锁屏后将暂停手机预览并保持仪表推流（当前预设：\(selectedBikePreset.shortTitle)）。"
+                ? "锁屏后将暂停手机预览并保持仪表推流（当前配置：\(activePresetShortSummary)）。"
                 : "提示：当前未开启后台保活，锁屏后系统将挂起连接。"
             startButton.isEnabled = true
             startButton.setTitle("断开无线 CarPlay", for: .normal)
@@ -882,7 +907,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             headerStatusChip.apply(text: "已就绪", color: SiqiStyle.success)
             sessionTitleLabel.text = "本机无线 CarPlay 就绪"
             sessionTitleLabel.textColor = SiqiStyle.textPrimary
-            sessionDescLabel.text = "连上仪表 Wi-Fi 后一键启动；当前车型预设：\(selectedBikePreset.shortTitle)（可在设置切换）"
+            sessionDescLabel.text = "连上仪表 Wi-Fi 后一键启动；当前配置：\(activePresetShortSummary)（可在设置切换）"
             startButton.isEnabled = true
             startButton.setTitle("启动无线 CarPlay", for: .normal)
             startButton.apply(variant: .primary)
@@ -991,8 +1016,11 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         let plan = selectedBikePreset.resolvePlan(
             icon: selectedIconPreset,
             videoMode: .transcode,
-            customProfile: customDisplayProfile
+            customProfile: customDisplayProfile,
+            customResolutionEnabled: isCustomResolutionEnabled
         )
+        let mirrorVpTop = (!isCustomResolutionEnabled && selectedBikePreset == .kove450RR) ? 0 : plan.viewportTop
+        let mirrorVpHeight = (!isCustomResolutionEnabled && selectedBikePreset == .kove450RR) ? plan.streamHeight : plan.viewportHeight
         let config = ReceiverConfiguration(
             name: "摩投",
             manufacturer: selectedBikePreset.manufacturer,
@@ -1018,16 +1046,17 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             eryaControlPort: eryaControlPort,
             siqiStreamWidth: plan.streamWidth,
             siqiStreamHeight: plan.streamHeight,
+            customResolutionOverride: isCustomResolutionEnabled,
             disableSafeAreaSquareCorners: true,
             safeAreaTopPixels: 0,
             safeAreaBottomPixels: 0,
             drawUIOutsideSafeArea: true,
-            viewportTopPixels: selectedBikePreset == .kove450RR ? 0 : plan.viewportTop,
-            viewportHeightPixels: selectedBikePreset == .kove450RR ? plan.streamHeight : plan.viewportHeight,
+            viewportTopPixels: mirrorVpTop,
+            viewportHeightPixels: mirrorVpHeight,
             overscanX: 1.0,
             widthPhysicalMM: plan.widthPhysicalMM,
             oemIconPNG: nil,
-            oemIconLabel: "KOVE"
+            oemIconLabel: selectedBikePreset.oemLabel
         )
         liveStreamSize = (plan.streamWidth, plan.streamHeight)
         if isKeepAliveEnabled { _ = keepAlive.start() }
@@ -1281,7 +1310,8 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         let plan = selectedBikePreset.resolvePlan(
             icon: selectedIconPreset,
             videoMode: selectedVideoMode,
-            customProfile: customDisplayProfile
+            customProfile: customDisplayProfile,
+            customResolutionEnabled: isCustomResolutionEnabled
         )
         let config = ReceiverConfiguration(
             name: "摩投",
@@ -1308,6 +1338,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             eryaControlPort: eryaControlPort,
             siqiStreamWidth: plan.streamWidth,
             siqiStreamHeight: plan.streamHeight,
+            customResolutionOverride: isCustomResolutionEnabled,
             disableSafeAreaSquareCorners: plan.disableSafeAreaSquareCorners,
             safeAreaTopPixels: plan.safeAreaTop,
             safeAreaBottomPixels: plan.safeAreaBottom,
@@ -1328,8 +1359,11 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         }
 
         let pwdLabel = password.isEmpty ? "开放网络(无密码)" : (password == Self.defaultSiqiPassword ? "默认密码 12345678" : "自定义密码")
+        let sessionPresetLabel = isCustomResolutionEnabled
+            ? "\(selectedBikePreset.title) + 自定义分辨率(\(plan.streamWidth)×\(plan.streamHeight))"
+            : selectedBikePreset.title
         SiqiDiagnosticLogger.shared.beginSession(
-            presetTitle: selectedBikePreset.title,
+            presetTitle: sessionPresetLabel,
             ssid: ssid,
             address: address,
             passwordSummary: pwdLabel,
@@ -1726,7 +1760,8 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         let plan = selectedBikePreset.resolvePlan(
             icon: selectedIconPreset,
             videoMode: selectedVideoMode,
-            customProfile: customDisplayProfile
+            customProfile: customDisplayProfile,
+            customResolutionEnabled: isCustomResolutionEnabled
         )
         let size: (width: Int, height: Int) = running
             ? liveCanvasSize

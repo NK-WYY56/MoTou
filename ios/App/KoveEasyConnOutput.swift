@@ -177,6 +177,9 @@ final class KoveEasyConnOutput {
         targetIP: String,
         streamWidth: Int = 1280,
         streamHeight: Int = 640,
+        viewportTop: Int = 0,
+        viewportHeight: Int = 0,
+        lockCustomResolution: Bool = false,
         aspectFit: Bool = false,
         onState: @escaping (String) -> Void,
         onSnapshot: @escaping (SiqiClusterSnapshot) -> Void,
@@ -189,6 +192,9 @@ final class KoveEasyConnOutput {
             targetIP: targetIP,
             defaultWidth: streamWidth,
             defaultHeight: streamHeight,
+            viewportTop: viewportTop,
+            viewportHeight: viewportHeight,
+            lockCustomResolution: lockCustomResolution,
             aspectFit: aspectFit,
             onState: onState,
             onSnapshot: onSnapshot,
@@ -220,6 +226,9 @@ final class KoveEasyConnOutput {
         let targetIP: String
         let defaultWidth: Int
         let defaultHeight: Int
+        let viewportTop: Int
+        let viewportHeight: Int
+        let lockCustomResolution: Bool
         let aspectFit: Bool
         let onState: (String) -> Void
         let onSnapshot: (SiqiClusterSnapshot) -> Void
@@ -287,6 +296,9 @@ final class KoveEasyConnOutput {
             targetIP: String,
             defaultWidth: Int,
             defaultHeight: Int,
+            viewportTop: Int,
+            viewportHeight: Int,
+            lockCustomResolution: Bool,
             aspectFit: Bool,
             onState: @escaping (String) -> Void,
             onSnapshot: @escaping (SiqiClusterSnapshot) -> Void,
@@ -297,6 +309,9 @@ final class KoveEasyConnOutput {
             self.targetIP = targetIP
             self.defaultWidth = defaultWidth
             self.defaultHeight = defaultHeight
+            self.viewportTop = viewportTop
+            self.viewportHeight = viewportHeight
+            self.lockCustomResolution = lockCustomResolution
             self.aspectFit = aspectFit
             self.negotiatedWidth = defaultWidth
             self.negotiatedHeight = defaultHeight
@@ -666,7 +681,13 @@ final class KoveEasyConnOutput {
         ) throws -> CVPixelBuffer {
             let srcW = CVPixelBufferGetWidth(image)
             let srcH = CVPixelBufferGetHeight(image)
-            if orientation == .up && !aspectFit && srcW == targetWidth && srcH == targetHeight {
+            let clampedTop = lockCustomResolution ? max(0, min(viewportTop, targetHeight - 64)) : 0
+            let effVpH = (lockCustomResolution && viewportHeight > 0)
+                ? max(64, min(viewportHeight, targetHeight - clampedTop))
+                : (targetHeight - clampedTop)
+            let hasCustomViewport = clampedTop > 0 || effVpH < targetHeight
+
+            if !hasCustomViewport && orientation == .up && !aspectFit && srcW == targetWidth && srcH == targetHeight {
                 return image
             }
 
@@ -701,6 +722,17 @@ final class KoveEasyConnOutput {
                 }
                 if let srcBase = CVPixelBufferGetBaseAddress(image),
                    let dstBase = CVPixelBufferGetBaseAddress(dst) {
+                    let dstStride = CVPixelBufferGetBytesPerRow(dst)
+                    if hasCustomViewport {
+                        var fullDst = vImage_Buffer(
+                            data: dstBase,
+                            height: vImagePixelCount(targetHeight),
+                            width: vImagePixelCount(targetWidth),
+                            rowBytes: dstStride
+                        )
+                        let blackBGRA: [UInt8] = [0, 0, 0, 255]
+                        _ = vImageBufferFill_ARGB8888(&fullDst, blackBGRA, vImage_Flags(kvImageNoFlags))
+                    }
                     var srcBuf = vImage_Buffer(
                         data: srcBase,
                         height: vImagePixelCount(srcH),
@@ -708,10 +740,10 @@ final class KoveEasyConnOutput {
                         rowBytes: CVPixelBufferGetBytesPerRow(image)
                     )
                     var dstBuf = vImage_Buffer(
-                        data: dstBase,
-                        height: vImagePixelCount(targetHeight),
+                        data: dstBase.advanced(by: clampedTop * dstStride),
+                        height: vImagePixelCount(effVpH),
                         width: vImagePixelCount(targetWidth),
-                        rowBytes: CVPixelBufferGetBytesPerRow(dst)
+                        rowBytes: dstStride
                     )
                     if vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageNoFlags)) == kvImageNoError {
                         return dst
@@ -720,16 +752,18 @@ final class KoveEasyConnOutput {
             }
 
             let bounds = CGRect(x: 0, y: 0, width: CGFloat(targetWidth), height: CGFloat(targetHeight))
+            let ciVpOriginY = CGFloat(targetHeight - clampedTop - effVpH)
+            let ciVpHeight = CGFloat(effVpH)
             let raw = CIImage(cvPixelBuffer: image)
             let src = orientation == .up ? raw : raw.oriented(forExifOrientation: Int32(orientation.rawValue))
             let ext = src.extent
             let transformed: CIImage
             if aspectFit {
-                let scale = min(CGFloat(targetWidth) / max(1, ext.width), CGFloat(targetHeight) / max(1, ext.height))
+                let scale = min(CGFloat(targetWidth) / max(1, ext.width), ciVpHeight / max(1, ext.height))
                 let drawW = ext.width * scale
                 let drawH = ext.height * scale
                 let offX = (CGFloat(targetWidth) - drawW) * 0.5
-                let offY = (CGFloat(targetHeight) - drawH) * 0.5
+                let offY = ciVpOriginY + (ciVpHeight - drawH) * 0.5
                 transformed = src
                     .transformed(by: CGAffineTransform(translationX: -ext.origin.x, y: -ext.origin.y))
                     .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -737,10 +771,11 @@ final class KoveEasyConnOutput {
                     .cropped(to: bounds)
             } else {
                 let sx = CGFloat(targetWidth) / max(1, ext.width)
-                let sy = CGFloat(targetHeight) / max(1, ext.height)
+                let sy = ciVpHeight / max(1, ext.height)
                 transformed = src
                     .transformed(by: CGAffineTransform(translationX: -ext.origin.x, y: -ext.origin.y))
                     .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                    .transformed(by: CGAffineTransform(translationX: 0, y: ciVpOriginY))
                     .cropped(to: bounds)
             }
             let composited = transformed.composited(over: CIImage(color: .black).cropped(to: bounds))
@@ -1224,10 +1259,12 @@ final class KoveEasyConnOutput {
                         switch req.command {
                         case KoveEasyConnProtocol.auxConfigCapture:
                             let cfg = try KoveEasyConnProtocol.CaptureConfiguration.parse(req.payload)
+                            let targetW = lockCustomResolution ? defaultWidth : cfg.width
+                            let targetH = lockCustomResolution ? defaultHeight : cfg.height
                             lock.lock()
-                            let dimsChanged = (negotiatedWidth != cfg.width || negotiatedHeight != cfg.height || negotiatedFPS != cfg.fps)
-                            negotiatedWidth = cfg.width
-                            negotiatedHeight = cfg.height
+                            let dimsChanged = (negotiatedWidth != targetW || negotiatedHeight != targetH || negotiatedFPS != cfg.fps)
+                            negotiatedWidth = targetW
+                            negotiatedHeight = targetH
                             negotiatedFPS = cfg.fps
                             hasNegotiatedCapture = true
                             if dimsChanged {
@@ -1236,12 +1273,16 @@ final class KoveEasyConnOutput {
                             lock.unlock()
                             var p = Data()
                             KoveEasyConnProtocol.appendLE(cfg.encoder, to: &p)
-                            KoveEasyConnProtocol.appendLE(UInt16(cfg.width), to: &p)
-                            KoveEasyConnProtocol.appendLE(UInt16(cfg.height), to: &p)
+                            KoveEasyConnProtocol.appendLE(UInt16(targetW), to: &p)
+                            KoveEasyConnProtocol.appendLE(UInt16(targetH), to: &p)
                             p.append(cfg.extensionFlag)
                             try fdWriteLocked(fd, try KoveEasyConnProtocol.auxiliary(req.command &+ 1, token: req.token, payload: p))
                             forceKeyframe()
-                            onLog("450RR 亿联协商画幅：\(cfg.width)×\(cfg.height) @ \(cfg.fps) FPS (ext=\(cfg.extensionFlag))")
+                            if lockCustomResolution {
+                                onLog("450RR 亿联协商画幅：仪表建议 \(cfg.width)×\(cfg.height) → 已按自定义分辨率锁定 \(targetW)×\(targetH) @ \(cfg.fps) FPS (ext=\(cfg.extensionFlag))")
+                            } else {
+                                onLog("450RR 亿联协商画幅：\(cfg.width)×\(cfg.height) @ \(cfg.fps) FPS (ext=\(cfg.extensionFlag))")
+                            }
                         case KoveEasyConnProtocol.auxScreenEvent:
                             break
                         case KoveEasyConnProtocol.auxGetVersion:

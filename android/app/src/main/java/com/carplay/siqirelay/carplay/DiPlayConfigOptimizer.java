@@ -17,6 +17,7 @@ public class DiPlayConfigOptimizer {
     private static final String LOCAL_PREF = "carplay_optimizer_prefs";
     private static final String KEY_BIKE_MODEL = "bike_model_preset";
     private static final String KEY_LAST_PROTOCOL_MODEL = "last_protocol_bike_model_v1";
+    private static final String KEY_CUSTOM_RESOLUTION_ENABLED = "custom_resolution_enabled_v1";
     private static final String KEY_ICON_MODE = "icon_size_mode";
     private static final String KEY_DEFAULTS_SEEDED = "defaults_seeded_v7";
     private static final String KEY_AUDIO_HEADSET_SEEDED = "audio_headset_default_seeded_v1";
@@ -232,9 +233,16 @@ public class DiPlayConfigOptimizer {
         }
 
         public String exportReport() {
+            return exportReport(null);
+        }
+
+        public String exportReport(String protocolTitle) {
             CustomDisplayProfile p = sanitized();
             int bottomPad = Math.max(0, p.streamHeight - p.viewportTop - p.viewportHeight);
             String escapedName = p.bikeName.replace("\\", "\\\\").replace("\"", "\\\"");
+            String protoLine = (protocolTitle != null && !protocolTitle.trim().isEmpty())
+                    ? ("连接协议：" + protocolTitle.trim() + "\n")
+                    : "";
             String json = "{\n"
                     + "  \"bikeName\": \"" + escapedName + "\",\n"
                     + "  \"streamWidth\": " + p.streamWidth + ",\n"
@@ -246,9 +254,10 @@ public class DiPlayConfigOptimizer {
                     + "  \"widthPhysicalMM\": " + p.widthPhysicalMM + ",\n"
                     + "  \"disableSafeAreaSquareCorners\": " + p.disableSafeAreaSquareCorners + "\n"
                     + "}";
-            return "【摩投 Android · 思骑仪表实测分辨率配置】\n"
+            return "【摩投 Android · 仪表实测自定义分辨率配置】\n"
+                    + protoLine
                     + "车型备注：" + p.bikeName + "\n"
-                    + "仪表推流分辨率（69B头/H.264）：" + p.streamWidth + " × " + p.streamHeight + " @ 30 FPS\n"
+                    + "仪表推流分辨率（H.264 / JPEG）：" + p.streamWidth + " × " + p.streamHeight + " @ 30 FPS\n"
                     + "虚拟画布（CarPlay/CarLife）：" + p.canvasWidth + " × " + p.canvasHeight + "\n"
                     + "有效视口范围：顶部偏移 " + p.viewportTop + " px，高度 " + p.viewportHeight
                     + " px（底部留黑 " + bottomPad + " px）\n"
@@ -413,25 +422,67 @@ public class DiPlayConfigOptimizer {
         return PRESETS[0];
     }
 
+    /**
+     * Merges a built-in protocol preset with a user custom resolution profile:
+     * keeps 100% of the chosen protocol's transport, BLE handshake, IP/ports, OEM identity and
+     * projection guide while overriding stream/canvas/viewport/corner dimensions.
+     */
+    public static BikePresetSpec mergeCustomResolution(BikePresetSpec protocolSpec, CustomDisplayProfile custom) {
+        BikePresetSpec base = (protocolSpec != null) ? protocolSpec : PRESETS[0];
+        if (custom == null) return base;
+        CustomDisplayProfile p = custom.sanitized();
+        return new BikePresetSpec(
+                base.id,
+                base.title,
+                base.description,
+                base.transport,
+                base.usesThinkerBleHandshake,
+                base.byteCatBLE,
+                base.defaultTargetIp,
+                base.targetFps,
+                p.streamWidth,
+                p.streamHeight,
+                p.canvasWidth,
+                p.canvasHeight,
+                p.viewportTop,
+                p.viewportHeight,
+                base.overscanX,
+                p.disableSafeAreaSquareCorners,
+                base.oemLabel,
+                base.manufacturer,
+                base.modelName,
+                base.projectionEntryGuide
+        );
+    }
+
     public static BikePresetSpec getPresetSpec(int modelId) {
         return findBuiltInPreset(modelId);
     }
 
     public static BikePresetSpec getPresetSpec(Context ctx, int modelId) {
         if (modelId == MODEL_CUSTOM) {
-            return loadCustomProfile(ctx).toBikePresetSpec();
+            BikePresetSpec base = findBuiltInPreset(getLastBuiltInBikeModelPreset(ctx));
+            return mergeCustomResolution(base, loadCustomProfile(ctx));
         }
         return findBuiltInPreset(modelId);
     }
 
     public static BikePresetSpec getActivePresetSpec(Context ctx) {
-        return getPresetSpec(ctx, getBikeModelPreset(ctx));
+        BikePresetSpec base = findBuiltInPreset(getBikeModelPreset(ctx));
+        if (ctx != null && isCustomResolutionEnabled(ctx)) {
+            return mergeCustomResolution(base, loadCustomProfile(ctx));
+        }
+        return base;
     }
 
     public static int getBikeModelPreset(Context ctx) {
-        int val = ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
-                .getInt(KEY_BIKE_MODEL, MODEL_KOVE_450RR);
-        if (val == MODEL_CUSTOM) return MODEL_CUSTOM;
+        if (ctx == null) return MODEL_KOVE_450RR;
+        SharedPreferences sp = ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE);
+        int val = sp.getInt(KEY_BIKE_MODEL, MODEL_KOVE_450RR);
+        if (val == MODEL_CUSTOM) {
+            // Migrate legacy MODEL_CUSTOM seamlessly to the last chosen built-in protocol.
+            return getLastBuiltInBikeModelPreset(ctx);
+        }
         for (BikePresetSpec spec : PRESETS) {
             if (spec.id == val) return val;
         }
@@ -442,8 +493,28 @@ public class DiPlayConfigOptimizer {
         return PRESETS.clone();
     }
 
+    public static boolean isCustomResolutionEnabled(Context ctx) {
+        if (ctx == null) return false;
+        SharedPreferences sp = ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE);
+        if (sp.contains(KEY_CUSTOM_RESOLUTION_ENABLED)) {
+            return sp.getBoolean(KEY_CUSTOM_RESOLUTION_ENABLED, false);
+        }
+        // Seamless upgrade for users who previously saved MODEL_CUSTOM.
+        return sp.getInt(KEY_BIKE_MODEL, MODEL_KOVE_450RR) == MODEL_CUSTOM;
+    }
+
+    public static void setCustomResolutionEnabled(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        SharedPreferences sp = ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE);
+        SharedPreferences.Editor ed = sp.edit().putBoolean(KEY_CUSTOM_RESOLUTION_ENABLED, enabled);
+        if (sp.getInt(KEY_BIKE_MODEL, MODEL_KOVE_450RR) == MODEL_CUSTOM) {
+            ed.putInt(KEY_BIKE_MODEL, getLastBuiltInBikeModelPreset(ctx));
+        }
+        ed.apply();
+    }
+
     public static boolean isCustomResolutionMode(Context ctx) {
-        return getBikeModelPreset(ctx) == MODEL_CUSTOM;
+        return isCustomResolutionEnabled(ctx);
     }
 
     public static int getLastBuiltInBikeModelPreset(Context ctx) {
@@ -457,24 +528,24 @@ public class DiPlayConfigOptimizer {
     }
 
     public static void setBikeModelPreset(Context ctx, int modelId) {
-        int safeId = MODEL_KOVE_450RR;
+        if (ctx == null) return;
         if (modelId == MODEL_CUSTOM) {
-            safeId = MODEL_CUSTOM;
-        } else {
-            for (BikePresetSpec spec : PRESETS) {
-                if (spec.id == modelId) {
-                    safeId = modelId;
-                    break;
-                }
+            // Preserve the user's selected protocol and simply enable custom resolution override.
+            setCustomResolutionEnabled(ctx, true);
+            return;
+        }
+        int safeId = MODEL_KOVE_450RR;
+        for (BikePresetSpec spec : PRESETS) {
+            if (spec.id == modelId) {
+                safeId = modelId;
+                break;
             }
         }
-        SharedPreferences.Editor ed = ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
+        ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
                 .edit()
-                .putInt(KEY_BIKE_MODEL, safeId);
-        if (safeId != MODEL_CUSTOM) {
-            ed.putInt(KEY_LAST_PROTOCOL_MODEL, safeId);
-        }
-        ed.apply();
+                .putInt(KEY_BIKE_MODEL, safeId)
+                .putInt(KEY_LAST_PROTOCOL_MODEL, safeId)
+                .apply();
     }
 
     public static String getKoveTargetIp(Context ctx) {
@@ -537,11 +608,11 @@ public class DiPlayConfigOptimizer {
 
     public static int[] getEffectiveCarLifeCanvasSize(Context ctx) {
         if (ctx == null) return new int[]{1280, 560};
-        int modelId = getBikeModelPreset(ctx);
-        if (modelId == MODEL_CUSTOM) {
+        if (isCustomResolutionEnabled(ctx)) {
             CustomDisplayProfile p = loadCustomProfile(ctx);
             return new int[]{p.canvasWidth, p.canvasHeight};
         }
+        int modelId = getBikeModelPreset(ctx);
         if (modelId != MODEL_KOVE_450RR) {
             BikePresetSpec spec = getPresetSpec(ctx, modelId);
             return new int[]{spec.baseWidth, spec.baseHeight};
@@ -620,12 +691,13 @@ public class DiPlayConfigOptimizer {
         }
 
         BikePresetSpec preset = getActivePresetSpec(ctx);
+        boolean customResEnabled = isCustomResolutionEnabled(ctx);
         int iconMode = getIconSizeMode(ctx);
 
         int scaleTenths;
         int scalePercent;
         int physicalMm;
-        if (preset.id == MODEL_CUSTOM) {
+        if (customResEnabled) {
             CustomDisplayProfile custom = loadCustomProfile(ctx);
             scaleTenths = 10;
             scalePercent = 100;

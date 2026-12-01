@@ -30,6 +30,8 @@ struct ReceiverConfiguration {
     /// Output stream resolution written into the 69-byte SiQi header and H.264 encoder.
     var siqiStreamWidth = SiqiKoveProtocol.width
     var siqiStreamHeight = SiqiKoveProtocol.height
+    /// When true, lock stream/viewport dimensions to the user's custom resolution even on EasyConn/Yunmo/Erya.
+    var customResolutionOverride = false
     /// When true, declare `cornerMasks = true` and omit `safeArea` so CarPlay draws crisp square corners.
     var disableSafeAreaSquareCorners = true
     var safeAreaTopPixels = 0

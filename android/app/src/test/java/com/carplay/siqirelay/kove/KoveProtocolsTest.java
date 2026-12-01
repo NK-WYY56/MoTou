@@ -165,5 +165,35 @@ public class KoveProtocolsTest {
                 .projectionEntryGuide.contains("长按左侧手把「上键」"));
         assertEquals(1_400_000, KoveEasyConnServer.recommendedBitrate(800, 480, 25));
         assertEquals(2_500_000, KoveEasyConnServer.recommendedBitrate(1280, 640, 30));
+
+        // Verify protocol + custom resolution merge keeps chosen protocol intact while overriding dimensions
+        com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.CustomDisplayProfile custom =
+                new com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.CustomDisplayProfile(
+                        "测试自定义", 800, 480, 1024, 600, 20, 440, 130, true);
+        com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.BikePresetSpec ecMerged =
+                com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.mergeCustomResolution(
+                        com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.getPresetSpec(
+                                com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.MODEL_KOVE_450RR_EASYCONN),
+                        custom);
+        assertEquals(com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.MODEL_KOVE_450RR_EASYCONN, ecMerged.id);
+        assertEquals(com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.TRANSPORT_EASYCONN, ecMerged.transport);
+        assertEquals(800, ecMerged.streamWidth);
+        assertEquals(480, ecMerged.streamHeight);
+        assertEquals(1024, ecMerged.baseWidth);
+        assertEquals(600, ecMerged.baseHeight);
+        assertEquals(20, ecMerged.viewportTop);
+        assertEquals(440, ecMerged.viewportHeight);
+        assertTrue(ecMerged.projectionEntryGuide.contains("长按左侧手把「上键」"));
+
+        com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.BikePresetSpec rallyMerged =
+                com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.mergeCustomResolution(
+                        com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.getPresetSpec(
+                                com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.MODEL_KOVE_450_RALLY),
+                        custom);
+        assertEquals(com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.MODEL_KOVE_450_RALLY, rallyMerged.id);
+        assertTrue(rallyMerged.usesThinkerBleHandshake);
+        assertTrue(rallyMerged.byteCatBLE);
+        assertEquals(800, rallyMerged.streamWidth);
+        assertEquals(480, rallyMerged.streamHeight);
     }
 }

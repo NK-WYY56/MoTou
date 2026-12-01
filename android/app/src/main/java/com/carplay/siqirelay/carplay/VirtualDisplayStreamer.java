@@ -256,16 +256,33 @@ public class VirtualDisplayStreamer implements KoveClusterServer.VideoControlCal
     public void updateBorderLayout() {
         mainHandler.post(() -> {
             DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(context);
-            if (clusterServer != null) {
-                clusterServer.setVideoOutputSize(preset.streamWidth, preset.streamHeight);
-            }
+            boolean lockCustom = DiPlayConfigOptimizer.isCustomResolutionEnabled(context);
             boolean wantJpeg = isJpegTransport(preset);
-            if (virtualDisplay != null && (preset.streamWidth != activeStreamWidth
-                    || preset.streamHeight != activeStreamHeight
+            boolean wantEasyConn = preset.transport == DiPlayConfigOptimizer.TRANSPORT_EASYCONN && easyConnServer != null;
+            int targetW;
+            int targetH;
+            if (lockCustom) {
+                targetW = preset.streamWidth;
+                targetH = preset.streamHeight;
+            } else if (wantJpeg && jpegClusterClient != null && jpegClusterClient.getNegotiatedWidth() > 0 && jpegClusterClient.getNegotiatedHeight() > 0) {
+                targetW = jpegClusterClient.getNegotiatedWidth();
+                targetH = jpegClusterClient.getNegotiatedHeight();
+            } else if (wantEasyConn && easyConnServer.getNegotiatedWidth() > 0 && easyConnServer.getNegotiatedHeight() > 0) {
+                targetW = easyConnServer.getNegotiatedWidth();
+                targetH = easyConnServer.getNegotiatedHeight();
+            } else {
+                targetW = preset.streamWidth;
+                targetH = preset.streamHeight;
+            }
+            if (clusterServer != null) {
+                clusterServer.setVideoOutputSize(targetW, targetH);
+            }
+            if (virtualDisplay != null && (targetW != activeStreamWidth
+                    || targetH != activeStreamHeight
                     || wantJpeg != activeJpegMode)) {
                 final int gen = ++sessionGen;
                 Log.i(TAG, "Stream config changed (" + activeStreamWidth + "x" + activeStreamHeight
-                        + " jpeg=" + activeJpegMode + " -> " + preset.streamWidth + "x" + preset.streamHeight
+                        + " jpeg=" + activeJpegMode + " -> " + targetW + "x" + targetH
                         + " jpeg=" + wantJpeg + "), restarting VirtualDisplay");
                 startVirtualScreenOnMain(gen);
                 return;
@@ -328,10 +345,14 @@ public class VirtualDisplayStreamer implements KoveClusterServer.VideoControlCal
 
         try {
             DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(context);
+            boolean lockCustom = DiPlayConfigOptimizer.isCustomResolutionEnabled(context);
             boolean useJpeg = isJpegTransport(preset) && jpegClusterClient != null;
             boolean useEasyConn = preset.transport == DiPlayConfigOptimizer.TRANSPORT_EASYCONN && easyConnServer != null;
             activeJpegMode = useJpeg;
-            if (useJpeg && jpegClusterClient.getNegotiatedWidth() > 0 && jpegClusterClient.getNegotiatedHeight() > 0) {
+            if (lockCustom) {
+                activeStreamWidth = preset.streamWidth;
+                activeStreamHeight = preset.streamHeight;
+            } else if (useJpeg && jpegClusterClient.getNegotiatedWidth() > 0 && jpegClusterClient.getNegotiatedHeight() > 0) {
                 activeStreamWidth = jpegClusterClient.getNegotiatedWidth();
                 activeStreamHeight = jpegClusterClient.getNegotiatedHeight();
             } else if (useEasyConn && easyConnServer.getNegotiatedWidth() > 0 && easyConnServer.getNegotiatedHeight() > 0) {

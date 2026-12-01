@@ -96,6 +96,8 @@ public class KoveEasyConnServer {
     private volatile boolean hasNegotiatedCapture = false;
     private volatile int negotiatedWidth = 1280;
     private volatile int negotiatedHeight = 640;
+    private volatile int clusterReportedWidth = 1280;
+    private volatile int clusterReportedHeight = 640;
     private volatile int targetFps = 30;
     private volatile long sentFrames = 0L;
     private volatile long sentBytes = 0L;
@@ -217,7 +219,29 @@ public class KoveEasyConnServer {
         }
     }
 
+    public synchronized void syncCustomResolutionConfig() {
+        DiPlayConfigOptimizer.BikePresetSpec spec = DiPlayConfigOptimizer.getActivePresetSpec(context);
+        boolean lockCustom = DiPlayConfigOptimizer.isCustomResolutionEnabled(context);
+        int targetW = lockCustom ? spec.streamWidth : (hasNegotiatedCapture ? clusterReportedWidth : spec.streamWidth);
+        int targetH = lockCustom ? spec.streamHeight : (hasNegotiatedCapture ? clusterReportedHeight : spec.streamHeight);
+        if (targetW > 0 && targetH > 0 && (negotiatedWidth != targetW || negotiatedHeight != targetH)) {
+            negotiatedWidth = targetW;
+            negotiatedHeight = targetH;
+            forceKeyframe();
+            if (connected) {
+                final int w = targetW;
+                final int h = targetH;
+                final int f = targetFps;
+                final String label = spec.title;
+                for (Listener l : listeners) {
+                    mainHandler.post(() -> l.onEasyConnConnected(w, h, f, label));
+                }
+            }
+        }
+    }
+
     public synchronized void start() {
+        syncCustomResolutionConfig();
         if (running.get()) return;
         running.set(true);
         connected = false;
@@ -792,23 +816,38 @@ public class KoveEasyConnServer {
         switch (req.command) {
             case KoveEasyConnProtocol.AUX_CONFIG_CAPTURE: {
                 KoveEasyConnProtocol.CaptureConfig cfg = KoveEasyConnProtocol.parseCaptureConfiguration(req.payload);
-                boolean changed = (negotiatedWidth != cfg.width || negotiatedHeight != cfg.height || targetFps != cfg.fps);
-                negotiatedWidth = cfg.width;
-                negotiatedHeight = cfg.height;
+                clusterReportedWidth = cfg.width;
+                clusterReportedHeight = cfg.height;
+                boolean lockCustom = DiPlayConfigOptimizer.isCustomResolutionEnabled(context);
+                DiPlayConfigOptimizer.BikePresetSpec spec = DiPlayConfigOptimizer.getActivePresetSpec(context);
+                int targetW = lockCustom ? spec.streamWidth : cfg.width;
+                int targetH = lockCustom ? spec.streamHeight : cfg.height;
+                boolean changed = (negotiatedWidth != targetW || negotiatedHeight != targetH || targetFps != cfg.fps);
+                negotiatedWidth = targetW;
+                negotiatedHeight = targetH;
                 targetFps = cfg.fps;
                 hasNegotiatedCapture = true;
+                KoveEasyConnProtocol.CaptureConfig replyCfg = lockCustom
+                        ? new KoveEasyConnProtocol.CaptureConfig(targetW, targetH, cfg.fps, cfg.encoder, cfg.extensionFlag)
+                        : cfg;
                 sendAuxLocked(out, writeLock, KoveEasyConnProtocol.auxiliary(
                         KoveEasyConnProtocol.AUX_CONFIG_CAPTURE + 1,
                         req.token,
-                        KoveEasyConnProtocol.configCaptureReply(cfg)));
+                        KoveEasyConnProtocol.configCaptureReply(replyCfg)));
                 forceKeyframe();
-                Log.i(TAG, "EasyConn negotiated " + cfg.width + "x" + cfg.height + "@" + cfg.fps + " ext=" + cfg.extensionFlag);
+                if (lockCustom) {
+                    Log.i(TAG, "EasyConn cluster suggested " + cfg.width + "x" + cfg.height
+                            + " -> custom locked " + targetW + "x" + targetH + "@" + cfg.fps + " ext=" + cfg.extensionFlag);
+                } else {
+                    Log.i(TAG, "EasyConn negotiated " + cfg.width + "x" + cfg.height + "@" + cfg.fps + " ext=" + cfg.extensionFlag);
+                }
                 if (connected && changed) {
-                    final int w = cfg.width;
-                    final int h = cfg.height;
+                    final int w = targetW;
+                    final int h = targetH;
                     final int f = cfg.fps;
+                    final String label = spec.title;
                     for (Listener l : listeners) {
-                        mainHandler.post(() -> l.onEasyConnConnected(w, h, f, "凯越 450RR（亿联仪表）"));
+                        mainHandler.post(() -> l.onEasyConnConnected(w, h, f, label));
                     }
                 }
                 break;

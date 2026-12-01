@@ -121,8 +121,8 @@ public class KoveJpegClusterClient {
         if (spec == null || spec.transport == DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE) return;
         stop();
         this.activeSpec = spec;
-        this.negotiatedWidth = spec.baseWidth;
-        this.negotiatedHeight = spec.baseHeight;
+        this.negotiatedWidth = spec.streamWidth;
+        this.negotiatedHeight = spec.streamHeight;
         this.targetFps = Math.max(5, spec.targetFps);
         this.sentFrames = 0L;
         this.sentBytes = 0L;
@@ -279,7 +279,7 @@ public class KoveJpegClusterClient {
                     synchronized (stateLock) {
                         if (f.command == 0x32 || f.command == 0x33) {
                             int[] dims = KoveYunmoProtocol.parseDimensions(f.payload);
-                            if (dims != null) {
+                            if (dims != null && !DiPlayConfigOptimizer.isCustomResolutionEnabled(context)) {
                                 negotiatedWidth = dims[0];
                                 negotiatedHeight = dims[1];
                             }
@@ -424,7 +424,7 @@ public class KoveJpegClusterClient {
         vReader.start();
 
         for (int attempt = 0; attempt < 16 && running.get(); attempt++) {
-            primaryOut.write(KoveEryaProtocol.start(spec.baseWidth, spec.baseHeight));
+            primaryOut.write(KoveEryaProtocol.start(spec.streamWidth, spec.streamHeight));
             primaryOut.flush();
             synchronized (stateLock) {
                 if (eryaParams == null) stateLock.wait(500);
@@ -443,8 +443,13 @@ public class KoveJpegClusterClient {
             throw new IOException("Erya 编码暂不支持: " + ready.encoding + " (需 JPEG 420)");
         }
 
-        negotiatedWidth = ready.width;
-        negotiatedHeight = ready.height;
+        if (DiPlayConfigOptimizer.isCustomResolutionEnabled(context)) {
+            negotiatedWidth = spec.streamWidth;
+            negotiatedHeight = spec.streamHeight;
+        } else {
+            negotiatedWidth = ready.width;
+            negotiatedHeight = ready.height;
+        }
         connected = true;
         updateStatus("已连接 " + spec.title + " (" + negotiatedWidth + "×" + negotiatedHeight + " JPEG 420)");
         notifyConnected(negotiatedWidth, negotiatedHeight, targetFps, spec.title);

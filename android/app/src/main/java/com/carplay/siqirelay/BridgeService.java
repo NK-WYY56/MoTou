@@ -226,7 +226,9 @@ public class BridgeService extends Service {
     public synchronized void refreshActiveTransport() {
         DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(this);
         MoTouDiagnosticLogger.log("CONFIG", "刷新传输协议: " + preset.title
-                + " (transport=" + preset.transport + ", stream=" + preset.streamWidth + "x" + preset.streamHeight + ")");
+                + " (transport=" + preset.transport
+                + ", customRes=" + DiPlayConfigOptimizer.isCustomResolutionEnabled(this)
+                + ", stream=" + preset.streamWidth + "x" + preset.streamHeight + ")");
         if (clusterServer != null) {
             clusterServer.setVideoOutputSize(preset.streamWidth, preset.streamHeight);
         }

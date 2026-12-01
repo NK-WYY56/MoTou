@@ -106,15 +106,16 @@ struct SiqiCustomDisplayProfile: Codable, Equatable, Sendable {
         }
     }
 
-    func exportReport(videoMode: SiqiVideoMode) -> String {
+    func exportReport(videoMode: SiqiVideoMode, protocolTitle: String? = nil) -> String {
         let p = sanitized()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let jsonString = (try? encoder.encode(p)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        let protoLine = protocolTitle.map { "连接协议：\($0)\n" } ?? ""
         return """
-        【摩投 · 思骑仪表实测分辨率配置】
-        车型备注：\(p.bikeName)
-        仪表推流分辨率（69B头/H.264）：\(p.streamWidth) × \(p.streamHeight) @ 30 FPS
+        【摩投 · 仪表实测自定义分辨率配置】
+        \(protoLine)车型备注：\(p.bikeName)
+        仪表推流分辨率（H.264 / JPEG）：\(p.streamWidth) × \(p.streamHeight) @ 30 FPS
         CarPlay 虚拟画布：\(p.carPlayWidth) × \(p.carPlayHeight)
         有效视口范围：顶部偏移 \(p.viewportTop) px，高度 \(p.viewportHeight) px（底部留黑 \(max(0, p.streamHeight - p.viewportTop - p.viewportHeight)) px）
         图标物理宽度：\(p.widthPhysicalMM) mm
@@ -161,7 +162,7 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
     case koveErya = 5
     case custom = 1
 
-    /// 所有内置车型连接协议（不含「自定义分辨率」，二者在设置中严格互斥）。
+    /// 所有内置车型连接协议（可独立与「自定义分辨率」叠加使用，不互相覆盖）。
     static var builtInProtocolPresets: [SiqiBikePreset] {
         allCases.filter { $0 != .custom }
     }
@@ -330,30 +331,15 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
     }
 
     /// 统一解析当前生效的推流分辨率、CarPlay 画布、视口偏移与安全区策略。
+    /// 当 `customResolutionEnabled == true`（或历史兼容 `.custom`）时，仅覆盖分辨率/画布/视口参数，
+    /// 调用方始终保留当前所选车型协议（`transport` / `usesThinkerBLE` / `byteCatBLE` / IP 端口等）。
     func resolvePlan(
         icon: SiqiIconSizePreset,
         videoMode: SiqiVideoMode,
-        customProfile: SiqiCustomDisplayProfile
+        customProfile: SiqiCustomDisplayProfile,
+        customResolutionEnabled: Bool = false
     ) -> SiqiResolvedDisplayPlan {
-        switch self {
-        case .kove450RR, .kove450RREasyConn, .easyConnUniversal, .kove450Rally, .kove800X, .kove625X, .koveErya:
-            let canvas = carPlayCanvasSize(for: icon, videoMode: videoMode)
-            let vp = viewportRect(for: videoMode)
-            let sa = airPlaySafeArea(for: videoMode)
-            return SiqiResolvedDisplayPlan(
-                streamWidth: streamWidth,
-                streamHeight: streamHeight,
-                carPlayWidth: canvas.width,
-                carPlayHeight: canvas.height,
-                viewportTop: vp.top,
-                viewportHeight: vp.height,
-                widthPhysicalMM: icon.widthPhysicalMM,
-                disableSafeAreaSquareCorners: sa.disableSafeAreaSquareCorners,
-                safeAreaTop: sa.top,
-                safeAreaBottom: sa.bottom,
-                drawOutside: sa.drawOutside
-            )
-        case .custom:
+        if customResolutionEnabled || self == .custom {
             let p = customProfile.sanitized()
             switch videoMode {
             case .transcode:
@@ -387,6 +373,22 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
                 )
             }
         }
+        let canvas = carPlayCanvasSize(for: icon, videoMode: videoMode)
+        let vp = viewportRect(for: videoMode)
+        let sa = airPlaySafeArea(for: videoMode)
+        return SiqiResolvedDisplayPlan(
+            streamWidth: streamWidth,
+            streamHeight: streamHeight,
+            carPlayWidth: canvas.width,
+            carPlayHeight: canvas.height,
+            viewportTop: vp.top,
+            viewportHeight: vp.height,
+            widthPhysicalMM: icon.widthPhysicalMM,
+            disableSafeAreaSquareCorners: sa.disableSafeAreaSquareCorners,
+            safeAreaTop: sa.top,
+            safeAreaBottom: sa.bottom,
+            drawOutside: sa.drawOutside
+        )
     }
 
     /// 按车型基准尺寸（450RR 思骑 2560×1120 与 Android 实测一致；亿联 1280×640；800X 竖屏 600×1024）计算 CarPlay 画布：

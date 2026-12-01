@@ -268,195 +268,183 @@
                 android:textSize="12sp"
                 android:textStyle="bold" />
 
-            <!-- Mutual Exclusion Switch: Built-in Protocol vs Custom Resolution -->
-            <LinearLayout
-                android:layout_width="match_parent"
+            <!-- 1. Built-in Vehicle / Connection Protocol Picker (Always active; never overwritten by Custom Resolution) -->
+            <TextView
+                android:id="@+id/tv_bike_model_label"
+                android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:layout_marginTop="12dp">
+                android:layout_marginTop="12dp"
+                android:text="选择车型 / 连接协议"
+                android:textColor="@color/diplay_text_primary"
+                android:textSize="14sp"
+                android:textStyle="bold" />
 
-                <Button
-                    android:id="@+id/btn_display_mode_protocol"
+            <!-- iOS-style floating popup selector trigger button -->
+            <LinearLayout
+                android:id="@+id/row_bike_model_picker"
+                android:layout_width="match_parent"
+                android:layout_height="46dp"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:paddingHorizontal="16dp"
+                android:layout_marginTop="8dp"
+                android:clickable="true"
+                android:focusable="true">
+
+                <TextView
+                    android:id="@+id/tv_bike_model_value"
                     android:layout_width="0dp"
-                    android:layout_height="38dp"
+                    android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:layout_marginEnd="4dp"
                     android:maxLines="1"
-                    android:text="车型连接协议"
-                    android:textSize="13sp"
+                    android:ellipsize="end"
+                    android:text="当前协议：凯越 450RR（思骑仪表）"
+                    android:textSize="14sp"
                     android:textStyle="bold" />
 
-                <Button
-                    android:id="@+id/btn_display_mode_custom"
-                    android:layout_width="0dp"
-                    android:layout_height="38dp"
-                    android:layout_weight="1"
-                    android:layout_marginStart="4dp"
-                    android:maxLines="1"
-                    android:text="自定义分辨率"
-                    android:textSize="13sp"
+                <TextView
+                    android:id="@+id/tv_bike_model_chevron"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:text="⇅"
+                    android:textSize="15sp"
                     android:textStyle="bold" />
             </LinearLayout>
 
             <TextView
-                android:id="@+id/tv_display_mode_hint"
+                android:id="@+id/tv_bike_model_desc"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:text="「车型连接协议」与「自定义分辨率」互斥，不可同时启用。"
+                android:text="思骑 H.264 · 直角无圆角黑边 · 四边等距留白 · 1:1 图标比例矫正"
                 android:textColor="@color/diplay_text_secondary"
                 android:textSize="12sp"
                 android:lineSpacingMultiplier="1.2" />
 
-            <!-- Protocol Mode Box (visible only when using built-in protocol presets) -->
+            <Button
+                android:id="@+id/btn_kove_network_config"
+                android:layout_width="match_parent"
+                android:layout_height="42dp"
+                android:layout_marginTop="10dp"
+                android:visibility="gone"
+                android:text="配置仪表 IP 与端口（625X / Erya / 亿联）"
+                android:textSize="13sp" />
+
+            <!-- 2. Independent Custom Resolution Override (can be enabled alongside ANY protocol above) -->
             <LinearLayout
-                android:id="@+id/layout_protocol_mode_box"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:layout_marginTop="10dp">
-
-                <TextView
-                    android:id="@+id/tv_bike_model_label"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="选择车型 / 连接协议"
-                    android:textColor="@color/diplay_text_primary"
-                    android:textSize="14sp"
-                    android:textStyle="bold" />
-
-                <!-- iOS-style floating popup selector trigger button -->
-                <LinearLayout
-                    android:id="@+id/row_bike_model_picker"
-                    android:layout_width="match_parent"
-                    android:layout_height="46dp"
-                    android:orientation="horizontal"
-                    android:gravity="center_vertical"
-                    android:paddingHorizontal="16dp"
-                    android:layout_marginTop="8dp"
-                    android:clickable="true"
-                    android:focusable="true">
-
-                    <TextView
-                        android:id="@+id/tv_bike_model_value"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:maxLines="1"
-                        android:ellipsize="end"
-                        android:text="当前协议：凯越 450RR（思骑仪表）"
-                        android:textSize="14sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/tv_bike_model_chevron"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="8dp"
-                        android:text="⇅"
-                        android:textSize="15sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-
-                <TextView
-                    android:id="@+id/tv_bike_model_desc"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:text="思骑 H.264 · 直角无圆角黑边 · 四边等距留白 · 1:1 图标比例矫正"
-                    android:textColor="@color/diplay_text_secondary"
-                    android:textSize="12sp"
-                    android:lineSpacingMultiplier="1.2" />
-
-                <Button
-                    android:id="@+id/btn_kove_network_config"
-                    android:layout_width="match_parent"
-                    android:layout_height="42dp"
-                    android:layout_marginTop="10dp"
-                    android:visibility="gone"
-                    android:text="配置仪表 IP 与端口（625X / Erya / 亿联）"
-                    android:textSize="13sp" />
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:layout_marginTop="14dp">
 
                 <LinearLayout
-                    android:id="@+id/layout_icon_size_box"
-                    android:layout_width="match_parent"
+                    android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:orientation="vertical"
-                    android:layout_marginTop="14dp">
+                    android:layout_weight="1"
+                    android:layout_marginEnd="12dp"
+                    android:orientation="vertical">
 
                     <TextView
-                        android:id="@+id/tv_icon_size_label"
+                        android:id="@+id/tv_custom_resolution_title"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="CarPlay 图标大小"
+                        android:text="自定义分辨率覆盖（保留上方协议）"
                         android:textColor="@color/diplay_text_primary"
                         android:textSize="14sp"
                         android:textStyle="bold" />
 
-                    <LinearLayout
-                        android:layout_width="match_parent"
+                    <TextView
+                        android:id="@+id/tv_custom_resolution_desc"
+                        android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:orientation="horizontal"
-                        android:layout_marginTop="8dp">
-
-                        <Button
-                            android:id="@+id/btn_icon_xl"
-                            android:layout_width="0dp"
-                            android:layout_height="40dp"
-                            android:layout_weight="1"
-                            android:layout_marginEnd="4dp"
-                            android:maxLines="1"
-                            android:text="超大图标"
-                            android:textSize="12sp" />
-
-                        <Button
-                            android:id="@+id/btn_icon_large"
-                            android:layout_width="0dp"
-                            android:layout_height="40dp"
-                            android:layout_weight="1"
-                            android:layout_marginHorizontal="4dp"
-                            android:maxLines="1"
-                            android:text="大图标(推荐)"
-                            android:textSize="12sp" />
-
-                        <Button
-                            android:id="@+id/btn_icon_std"
-                            android:layout_width="0dp"
-                            android:layout_height="40dp"
-                            android:layout_weight="1"
-                            android:layout_marginStart="4dp"
-                            android:maxLines="1"
-                            android:text="标准"
-                            android:textSize="12sp" />
-                    </LinearLayout>
+                        android:layout_marginTop="4dp"
+                        android:text="可与上方任意车型协议同时启用：开启后保留所选连接协议，按自定义推流宽高、画布与视口参数推流；关闭则使用协议默认标定/协商分辨率。"
+                        android:textColor="@color/diplay_text_secondary"
+                        android:textSize="12sp"
+                        android:lineSpacingMultiplier="1.2" />
                 </LinearLayout>
+
+                <Switch
+                    android:id="@+id/sw_custom_resolution"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:checked="false" />
             </LinearLayout>
 
-            <!-- Custom Resolution Mode Box (mutually exclusive with built-in protocol mode) -->
+            <TextView
+                android:id="@+id/tv_custom_profile_summary"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:padding="12dp"
+                android:visibility="gone"
+                android:textSize="12sp"
+                android:lineSpacingMultiplier="1.25" />
+
+            <Button
+                android:id="@+id/btn_resolution_tuner"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="10dp"
+                android:text="手动调节自定义分辨率 / 保存与导出  ›"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <!-- 3. Icon Size (applies when Custom Resolution override is OFF) -->
             <LinearLayout
-                android:id="@+id/layout_custom_mode_box"
+                android:id="@+id/layout_icon_size_box"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
-                android:visibility="gone"
-                android:layout_marginTop="10dp">
+                android:layout_marginTop="14dp">
 
                 <TextView
-                    android:id="@+id/tv_custom_profile_summary"
+                    android:id="@+id/tv_icon_size_label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="CarPlay 图标大小"
+                    android:textColor="@color/diplay_text_primary"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:padding="12dp"
-                    android:textSize="12sp"
-                    android:lineSpacingMultiplier="1.25" />
+                    android:orientation="horizontal"
+                    android:layout_marginTop="8dp">
 
-                <Button
-                    android:id="@+id/btn_resolution_tuner"
-                    android:layout_width="match_parent"
-                    android:layout_height="44dp"
-                    android:layout_marginTop="10dp"
-                    android:text="手动调节分辨率 / 保存与导出（思骑黑屏适配）  ›"
-                    android:textSize="13sp"
-                    android:textStyle="bold" />
+                    <Button
+                        android:id="@+id/btn_icon_xl"
+                        android:layout_width="0dp"
+                        android:layout_height="40dp"
+                        android:layout_weight="1"
+                        android:layout_marginEnd="4dp"
+                        android:maxLines="1"
+                        android:text="超大图标"
+                        android:textSize="12sp" />
+
+                    <Button
+                        android:id="@+id/btn_icon_large"
+                        android:layout_width="0dp"
+                        android:layout_height="40dp"
+                        android:layout_weight="1"
+                        android:layout_marginHorizontal="4dp"
+                        android:maxLines="1"
+                        android:text="大图标(推荐)"
+                        android:textSize="12sp" />
+
+                    <Button
+                        android:id="@+id/btn_icon_std"
+                        android:layout_width="0dp"
+                        android:layout_height="40dp"
+                        android:layout_weight="1"
+                        android:layout_marginStart="4dp"
+                        android:maxLines="1"
+                        android:text="标准"
+                        android:textSize="12sp" />
+                </LinearLayout>
             </LinearLayout>
 
             <Button

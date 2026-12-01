@@ -144,15 +144,20 @@ public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControl
     public synchronized void updateResolutionIfRunning() {
         if (!mirroring || mediaProjection == null) return;
         DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(context);
+        boolean lockCustom = DiPlayConfigOptimizer.isCustomResolutionEnabled(context);
         boolean wantJpeg = preset.transport == DiPlayConfigOptimizer.TRANSPORT_YUNMO
                 || preset.transport == DiPlayConfigOptimizer.TRANSPORT_ERYA;
         boolean wantEasyConn = preset.transport == DiPlayConfigOptimizer.TRANSPORT_EASYCONN && easyConnServer != null;
-        int w = wantJpeg && jpegClusterClient != null && jpegClusterClient.getNegotiatedWidth() > 0
+        int w = lockCustom
+                ? preset.streamWidth
+                : (wantJpeg && jpegClusterClient != null && jpegClusterClient.getNegotiatedWidth() > 0
                 ? jpegClusterClient.getNegotiatedWidth()
-                : (wantEasyConn && easyConnServer.getNegotiatedWidth() > 0 ? easyConnServer.getNegotiatedWidth() : preset.streamWidth);
-        int h = wantJpeg && jpegClusterClient != null && jpegClusterClient.getNegotiatedHeight() > 0
+                : (wantEasyConn && easyConnServer.getNegotiatedWidth() > 0 ? easyConnServer.getNegotiatedWidth() : preset.streamWidth));
+        int h = lockCustom
+                ? preset.streamHeight
+                : (wantJpeg && jpegClusterClient != null && jpegClusterClient.getNegotiatedHeight() > 0
                 ? jpegClusterClient.getNegotiatedHeight()
-                : (wantEasyConn && easyConnServer.getNegotiatedHeight() > 0 ? easyConnServer.getNegotiatedHeight() : preset.streamHeight);
+                : (wantEasyConn && easyConnServer.getNegotiatedHeight() > 0 ? easyConnServer.getNegotiatedHeight() : preset.streamHeight));
         int fps = wantEasyConn && easyConnServer.getTargetFps() > 0
                 ? Math.max(15, Math.min(30, easyConnServer.getTargetFps()))
                 : preset.targetFps;
@@ -175,11 +180,15 @@ public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControl
         teardownDisplayOnlyLocked();
 
         DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(context);
+        boolean lockCustom = DiPlayConfigOptimizer.isCustomResolutionEnabled(context);
         boolean useJpeg = (preset.transport == DiPlayConfigOptimizer.TRANSPORT_YUNMO
                 || preset.transport == DiPlayConfigOptimizer.TRANSPORT_ERYA) && jpegClusterClient != null;
         boolean useEasyConn = preset.transport == DiPlayConfigOptimizer.TRANSPORT_EASYCONN && easyConnServer != null;
         activeJpegMode = useJpeg;
-        if (useJpeg && jpegClusterClient.getNegotiatedWidth() > 0 && jpegClusterClient.getNegotiatedHeight() > 0) {
+        if (lockCustom) {
+            activeWidth = preset.streamWidth;
+            activeHeight = preset.streamHeight;
+        } else if (useJpeg && jpegClusterClient.getNegotiatedWidth() > 0 && jpegClusterClient.getNegotiatedHeight() > 0) {
             activeWidth = jpegClusterClient.getNegotiatedWidth();
             activeHeight = jpegClusterClient.getNegotiatedHeight();
         } else if (useEasyConn && easyConnServer.getNegotiatedWidth() > 0 && easyConnServer.getNegotiatedHeight() > 0) {

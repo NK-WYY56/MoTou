@@ -49,13 +49,11 @@ public class SettingsActivity extends Activity {
     private Switch swHeadsetAudio;
     private Switch swAutoConnect;
     private Switch swAutoBackground;
+    private Switch swCustomResolution;
 
     private View rowBikeModelPicker;
-    private View layoutProtocolModeBox;
-    private View layoutCustomModeBox;
     private View layoutIconSizeBox;
     private TextView tvAutoConnectSummary;
-    private TextView tvDisplayModeHint;
     private TextView tvBikeModelValue;
     private TextView tvBikeModelChevron;
     private TextView tvBikeModelDesc;
@@ -64,8 +62,6 @@ public class SettingsActivity extends Activity {
     private TextView tvSettingsKeyLog;
 
     private Button btnBack;
-    private Button btnDisplayModeProtocol;
-    private Button btnDisplayModeCustom;
     private Button btnIconXl;
     private Button btnIconLarge;
     private Button btnIconStd;
@@ -171,13 +167,11 @@ public class SettingsActivity extends Activity {
         swHeadsetAudio = findViewById(R.id.sw_headset_audio);
         swAutoConnect = findViewById(R.id.sw_auto_connect);
         swAutoBackground = findViewById(R.id.sw_auto_background);
+        swCustomResolution = findViewById(R.id.sw_custom_resolution);
 
         rowBikeModelPicker = findViewById(R.id.row_bike_model_picker);
-        layoutProtocolModeBox = findViewById(R.id.layout_protocol_mode_box);
-        layoutCustomModeBox = findViewById(R.id.layout_custom_mode_box);
         layoutIconSizeBox = findViewById(R.id.layout_icon_size_box);
         tvAutoConnectSummary = findViewById(R.id.tv_auto_connect_summary);
-        tvDisplayModeHint = findViewById(R.id.tv_display_mode_hint);
         tvBikeModelValue = findViewById(R.id.tv_bike_model_value);
         tvBikeModelChevron = findViewById(R.id.tv_bike_model_chevron);
         tvBikeModelDesc = findViewById(R.id.tv_bike_model_desc);
@@ -185,8 +179,6 @@ public class SettingsActivity extends Activity {
         tvDongleStatus = findViewById(R.id.tv_dongle_status);
         tvSettingsKeyLog = findViewById(R.id.tv_settings_key_log);
 
-        btnDisplayModeProtocol = findViewById(R.id.btn_display_mode_protocol);
-        btnDisplayModeCustom = findViewById(R.id.btn_display_mode_custom);
         btnIconXl = findViewById(R.id.btn_icon_xl);
         btnIconLarge = findViewById(R.id.btn_icon_large);
         btnIconStd = findViewById(R.id.btn_icon_std);
@@ -230,13 +222,14 @@ public class SettingsActivity extends Activity {
         setPrimaryText(R.id.tv_auto_connect_title);
         setPrimaryText(R.id.tv_auto_bg_title);
         setPrimaryText(R.id.tv_bike_model_label);
+        setPrimaryText(R.id.tv_custom_resolution_title);
         setPrimaryText(R.id.tv_icon_size_label);
         setPrimaryText(R.id.tv_key_test_label);
 
         setSecondaryText(R.id.tv_headset_audio_desc);
         setSecondaryText(R.id.tv_auto_connect_summary);
         setSecondaryText(R.id.tv_auto_bg_desc);
-        setSecondaryText(R.id.tv_display_mode_hint);
+        setSecondaryText(R.id.tv_custom_resolution_desc);
         setSecondaryText(R.id.tv_bike_model_desc);
         setSecondaryText(R.id.tv_custom_profile_summary);
         setSecondaryText(R.id.tv_dongle_status);
@@ -263,6 +256,7 @@ public class SettingsActivity extends Activity {
         DiPlayStyle.styleSwitch(swHeadsetAudio, palette);
         DiPlayStyle.styleSwitch(swAutoConnect, palette);
         DiPlayStyle.styleSwitch(swAutoBackground, palette);
+        DiPlayStyle.styleSwitch(swCustomResolution, palette);
     }
 
     private void styleProtocolSelectorPill(View view) {
@@ -323,20 +317,14 @@ public class SettingsActivity extends Activity {
             AutoConnectManager.getInstance(this).setAutoBackgroundEnabled(isChecked);
         });
 
-        btnDisplayModeProtocol.setOnClickListener(v -> {
-            if (!DiPlayConfigOptimizer.isCustomResolutionMode(this)) return;
-            int restoreId = DiPlayConfigOptimizer.getLastBuiltInBikeModelPreset(this);
-            DiPlayConfigOptimizer.setBikeModelPreset(this, restoreId);
+        swCustomResolution.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (!buttonView.isPressed()) return;
+            DiPlayConfigOptimizer.setCustomResolutionEnabled(this, isChecked);
             updatePresetButtonsUi();
             DiPlayConfigOptimizer.BikePresetSpec spec = DiPlayConfigOptimizer.getActivePresetSpec(this);
-            applyPresetConfigAndReconnect("已切换为「" + spec.title + "」协议");
-        });
-
-        btnDisplayModeCustom.setOnClickListener(v -> {
-            if (DiPlayConfigOptimizer.isCustomResolutionMode(this)) return;
-            DiPlayConfigOptimizer.setBikeModelPreset(this, DiPlayConfigOptimizer.MODEL_CUSTOM);
-            updatePresetButtonsUi();
-            applyPresetConfigAndReconnect("已切换为自定义分辨率模式");
+            applyPresetConfigAndReconnect(isChecked
+                    ? ("已保留「" + spec.title + "」协议并开启自定义分辨率")
+                    : ("已关闭自定义分辨率，恢复「" + spec.title + "」默认参数"));
         });
 
         rowBikeModelPicker.setOnClickListener(this::showProtocolFloatingMenu);
@@ -480,7 +468,7 @@ public class SettingsActivity extends Activity {
 
     /**
      * Floating rounded translucent popup menu matching iOS UIMenu style (✓ checkmark on left, crisp rows).
-     * Lists ONLY built-in vehicle protocols; custom resolution is strictly separated via the mode toggle.
+     * Lists all 7 built-in vehicle protocols; custom resolution can be toggled and tuned independently.
      */
     private void showProtocolFloatingMenu(View anchor) {
         if (protocolPopupWindow != null && protocolPopupWindow.isShowing()) {
@@ -627,57 +615,48 @@ public class SettingsActivity extends Activity {
     }
 
     private void updatePresetButtonsUi() {
-        boolean isCustom = DiPlayConfigOptimizer.isCustomResolutionMode(this);
-        DiPlayStyle.styleSegmentedButton(btnDisplayModeProtocol, palette, !isCustom);
-        DiPlayStyle.styleSegmentedButton(btnDisplayModeCustom, palette, isCustom);
+        boolean isCustom = DiPlayConfigOptimizer.isCustomResolutionEnabled(this);
+        DiPlayConfigOptimizer.BikePresetSpec spec = DiPlayConfigOptimizer.getActivePresetSpec(this);
 
-        if (layoutProtocolModeBox != null) {
-            layoutProtocolModeBox.setVisibility(isCustom ? View.GONE : View.VISIBLE);
+        if (tvBikeModelValue != null) {
+            tvBikeModelValue.setText("当前协议：" + spec.title);
         }
-        if (layoutCustomModeBox != null) {
-            layoutCustomModeBox.setVisibility(isCustom ? View.VISIBLE : View.GONE);
+        if (tvBikeModelDesc != null) {
+            tvBikeModelDesc.setText(spec.description);
         }
-
-        if (isCustom) {
-            DiPlayConfigOptimizer.CustomDisplayProfile p = DiPlayConfigOptimizer.loadCustomProfile(this);
-            if (tvDisplayModeHint != null) {
-                tvDisplayModeHint.setText("已启用「自定义分辨率」（与车型连接协议互斥，走思骑通用协议）；如需亿联 / 625X / Erya 请切回左侧「车型连接协议」。");
+        if (btnKoveNetworkConfig != null) {
+            btnKoveNetworkConfig.setVisibility(spec.transport != DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE
+                    ? View.VISIBLE : View.GONE);
+            if (spec.transport == DiPlayConfigOptimizer.TRANSPORT_EASYCONN) {
+                String ip = DiPlayConfigOptimizer.getKoveTargetIp(this);
+                btnKoveNetworkConfig.setText("亿联仪表直连 IP（留空则自动发现）："
+                        + (ip.isEmpty() || "192.168.4.1".equals(ip) ? "自动发现/网关" : ip) + "  ›");
+            } else {
+                btnKoveNetworkConfig.setText("625X / Erya 直连 IP 与端口："
+                        + DiPlayConfigOptimizer.getKoveTargetIp(this) + " ("
+                        + DiPlayConfigOptimizer.getEryaVideoPort(this) + "/"
+                        + DiPlayConfigOptimizer.getEryaControlPort(this) + ")  ›");
             }
-            if (tvCustomProfileSummary != null) {
-                tvCustomProfileSummary.setText("当前自定义配置：" + p.bikeName
+        }
+
+        if (swCustomResolution != null) {
+            swCustomResolution.setChecked(isCustom);
+        }
+        if (tvCustomProfileSummary != null) {
+            tvCustomProfileSummary.setVisibility(isCustom ? View.VISIBLE : View.GONE);
+            if (isCustom) {
+                DiPlayConfigOptimizer.CustomDisplayProfile p = DiPlayConfigOptimizer.loadCustomProfile(this);
+                tvCustomProfileSummary.setText("已叠加自定义分辨率（保留「" + spec.title + "」协议）：" + p.bikeName
                         + "\n仪表推流 " + p.streamWidth + "×" + p.streamHeight
                         + " · 虚拟画布 " + p.canvasWidth + "×" + p.canvasHeight
                         + " · 视口 y=" + p.viewportTop + ", h=" + p.viewportHeight
                         + " · " + p.widthPhysicalMM + "mm");
             }
-        } else {
-            DiPlayConfigOptimizer.BikePresetSpec spec = DiPlayConfigOptimizer.getActivePresetSpec(this);
-            if (tvDisplayModeHint != null) {
-                tvDisplayModeHint.setText("与「自定义分辨率」互斥：当前严格按所选车型协议与实车标定/协商分辨率运行。");
-            }
-            if (tvBikeModelValue != null) {
-                tvBikeModelValue.setText("当前协议：" + spec.title);
-            }
-            if (tvBikeModelDesc != null) {
-                tvBikeModelDesc.setText(spec.description);
-            }
-            if (btnKoveNetworkConfig != null) {
-                btnKoveNetworkConfig.setVisibility(spec.transport != DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE
-                        ? View.VISIBLE : View.GONE);
-                if (spec.transport == DiPlayConfigOptimizer.TRANSPORT_EASYCONN) {
-                    String ip = DiPlayConfigOptimizer.getKoveTargetIp(this);
-                    btnKoveNetworkConfig.setText("亿联仪表直连 IP（留空则自动发现）："
-                            + (ip.isEmpty() || "192.168.4.1".equals(ip) ? "自动发现/网关" : ip) + "  ›");
-                } else {
-                    btnKoveNetworkConfig.setText("625X / Erya 直连 IP 与端口："
-                            + DiPlayConfigOptimizer.getKoveTargetIp(this) + " ("
-                            + DiPlayConfigOptimizer.getEryaVideoPort(this) + "/"
-                            + DiPlayConfigOptimizer.getEryaControlPort(this) + ")  ›");
-                }
-            }
-            if (layoutIconSizeBox != null) {
-                layoutIconSizeBox.setVisibility(View.VISIBLE);
-            }
+        }
+        if (layoutIconSizeBox != null) {
+            layoutIconSizeBox.setVisibility(isCustom ? View.GONE : View.VISIBLE);
+        }
+        if (!isCustom) {
             int iconMode = DiPlayConfigOptimizer.getIconSizeMode(this);
             DiPlayStyle.styleSegmentedButton(btnIconXl, palette, iconMode == DiPlayConfigOptimizer.ICON_MODE_XL);
             DiPlayStyle.styleSegmentedButton(btnIconLarge, palette, iconMode == DiPlayConfigOptimizer.ICON_MODE_LARGE);

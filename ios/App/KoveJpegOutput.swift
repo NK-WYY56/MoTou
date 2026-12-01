@@ -23,6 +23,9 @@ final class KoveJpegOutput {
         eryaControlPort: UInt16,
         streamWidth: Int,
         streamHeight: Int,
+        viewportTop: Int = 0,
+        viewportHeight: Int = 0,
+        lockCustomResolution: Bool = false,
         onState: @escaping (String) -> Void,
         onSnapshot: @escaping (SiqiClusterSnapshot) -> Void,
         onLog: @escaping (String) -> Void,
@@ -38,6 +41,9 @@ final class KoveJpegOutput {
             eryaControlPort: eryaControlPort,
             streamWidth: streamWidth,
             streamHeight: streamHeight,
+            viewportTop: viewportTop,
+            viewportHeight: viewportHeight,
+            lockCustomResolution: lockCustomResolution,
             onState: onState,
             onSnapshot: onSnapshot,
             onLog: onLog,
@@ -73,6 +79,9 @@ final class KoveJpegOutput {
         let eryaControlPort: UInt16
         let streamWidth: Int
         let streamHeight: Int
+        let viewportTop: Int
+        let viewportHeight: Int
+        let lockCustomResolution: Bool
         let onState: (String) -> Void
         let onSnapshot: (SiqiClusterSnapshot) -> Void
         let onLog: (String) -> Void
@@ -137,6 +146,9 @@ final class KoveJpegOutput {
             eryaControlPort: UInt16,
             streamWidth: Int,
             streamHeight: Int,
+            viewportTop: Int,
+            viewportHeight: Int,
+            lockCustomResolution: Bool,
             onState: @escaping (String) -> Void,
             onSnapshot: @escaping (SiqiClusterSnapshot) -> Void,
             onLog: @escaping (String) -> Void,
@@ -150,6 +162,9 @@ final class KoveJpegOutput {
             self.eryaControlPort = eryaControlPort
             self.streamWidth = streamWidth
             self.streamHeight = streamHeight
+            self.viewportTop = viewportTop
+            self.viewportHeight = viewportHeight
+            self.lockCustomResolution = lockCustomResolution
             self.onState = onState
             self.onSnapshot = onSnapshot
             self.onLog = onLog
@@ -483,7 +498,9 @@ final class KoveJpegOutput {
                 lock.unlock()
 
                 let encodeStart = ProcessInfo.processInfo.systemUptime
-                let size = currentConn.negotiatedSize
+                let size = lockCustomResolution
+                    ? (width: max(16, streamWidth), height: max(16, streamHeight))
+                    : currentConn.negotiatedSize
                 guard let jpegData = encodeAdaptiveJPEG(
                     pixelBuffer: pixelBuffer,
                     orientation: orientation,
@@ -600,11 +617,15 @@ final class KoveJpegOutput {
             let srcH = CVPixelBufferGetHeight(pixelBuffer)
             guard srcW > 1, srcH > 1 else { return nil }
 
-            let scale = min(Double(targetWidth) / Double(srcW), Double(targetHeight) / Double(srcH))
+            let clampedTop = lockCustomResolution ? max(0, min(viewportTop, targetHeight - 64)) : 0
+            let effVpH = (lockCustomResolution && viewportHeight > 0)
+                ? max(64, min(viewportHeight, targetHeight - clampedTop))
+                : (targetHeight - clampedTop)
+            let scale = min(Double(targetWidth) / Double(srcW), Double(effVpH) / Double(srcH))
             let drawW = max(1, min(targetWidth, Int((Double(srcW) * scale).rounded())))
-            let drawH = max(1, min(targetHeight, Int((Double(srcH) * scale).rounded())))
+            let drawH = max(1, min(effVpH, Int((Double(srcH) * scale).rounded())))
             let offX = (targetWidth - drawW) / 2
-            let offY = (targetHeight - drawH) / 2
+            let offY = clampedTop + (effVpH - drawH) / 2
 
             let bytesPerRow = targetWidth * 4
             if reusableContext == nil || reusableSize.width != targetWidth || reusableSize.height != targetHeight {
@@ -665,11 +686,17 @@ final class KoveJpegOutput {
             let src = orientation == .up ? rawSrc : rawSrc.oriented(forExifOrientation: Int32(orientation.rawValue))
             let ext = src.extent
             guard ext.width > 1, ext.height > 1 else { return nil }
-            let scale = min(CGFloat(targetWidth) / ext.width, CGFloat(targetHeight) / ext.height)
+            let clampedTop = lockCustomResolution ? max(0, min(viewportTop, targetHeight - 64)) : 0
+            let effVpH = (lockCustomResolution && viewportHeight > 0)
+                ? max(64, min(viewportHeight, targetHeight - clampedTop))
+                : (targetHeight - clampedTop)
+            let ciVpOriginY = CGFloat(targetHeight - clampedTop - effVpH)
+            let ciVpHeight = CGFloat(effVpH)
+            let scale = min(CGFloat(targetWidth) / ext.width, ciVpHeight / ext.height)
             let drawW = ext.width * scale
             let drawH = ext.height * scale
             let offX = (CGFloat(targetWidth) - drawW) * 0.5
-            let offY = (CGFloat(targetHeight) - drawH) * 0.5
+            let offY = ciVpOriginY + (ciVpHeight - drawH) * 0.5
             let bounds = CGRect(x: 0, y: 0, width: CGFloat(targetWidth), height: CGFloat(targetHeight))
             let scaled = src
                 .transformed(by: CGAffineTransform(translationX: -ext.origin.x, y: -ext.origin.y))

@@ -66,7 +66,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
-                android:text="其他车型连上 15456 但黑屏时，通常是仪表解码器只认特定推流分辨率（常见 800×480 或 1024×600）。先点常见模板测试出画，再微调比例与留白。"
+                android:text="保存自定义分辨率不会改变上方所选车型连接协议。连上但黑屏或比例不对时，可先点下方常见模板测试出画，再微调推流宽高、画布与上下留白。"
                 android:textColor="@color/diplay_text_secondary"
                 android:textSize="12sp"
                 android:lineSpacingMultiplier="1.25" />

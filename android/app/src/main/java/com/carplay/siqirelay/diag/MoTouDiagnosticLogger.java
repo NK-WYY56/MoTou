@@ -359,7 +359,7 @@ public final class MoTouDiagnosticLogger {
         sb.append("当前协议: ").append(spec.title)
                 .append(" (id=").append(spec.id)
                 .append(", transport=").append(transportName(spec.transport))
-                .append(", custom=").append(spec.id == DiPlayConfigOptimizer.MODEL_CUSTOM)
+                .append(", customRes=").append(DiPlayConfigOptimizer.isCustomResolutionEnabled(ctx))
                 .append(", stream=").append(spec.streamWidth).append("x").append(spec.streamHeight).append(")\n");
         sb.append("权限状态: ").append(permissionsSummary(ctx)).append('\n');
         sb.append("当前网卡: ").append(networkInterfacesSnapshot()).append('\n');

@@ -89,7 +89,7 @@ private func testPacketLayouts() {
            "expected all 8 Kove + EasyConn + custom presets")
     expect(!SiqiBikePreset.builtInProtocolPresets.contains(.custom)
            && SiqiBikePreset.builtInProtocolPresets.count == 7,
-           "builtInProtocolPresets must exclude custom for strict mutual exclusion")
+           "builtInProtocolPresets must contain the 7 built-in protocols")
     expect(SiqiBikePreset.kove450RR.clusterProjectionGuideText.contains("长按左侧手把「上键」")
            && SiqiBikePreset.kove450RREasyConn.clusterProjectionGuideText.contains("长按左侧手把「上键」"),
            "450RR projection entry guide must mention long-pressing left handlebar UP key")
@@ -141,9 +141,43 @@ private func testPacketLayouts() {
     expect(rawCustom.streamWidth == 800 && rawCustom.streamHeight == 480, "custom stream dims must align even")
     expect(rawCustom.carPlayWidth == 798 && rawCustom.carPlayHeight == 478, "custom carPlay dims must align even")
     expect(rawCustom.viewportTop == 20 && rawCustom.viewportHeight == 460, "custom viewport height must clamp inside streamHeight")
-    let report = rawCustom.exportReport(videoMode: .transcode)
-    expect(report.contains("凯越 321RR") && report.contains("800 × 480") && report.contains("\"streamWidth\" : 800"),
+    let report = rawCustom.exportReport(videoMode: .transcode, protocolTitle: SiqiBikePreset.kove450RREasyConn.title)
+    expect(report.contains("凯越 321RR") && report.contains("800 × 480")
+           && report.contains("\"streamWidth\" : 800") && report.contains("亿联仪表"),
            "export report missing expected fields")
+
+    // Verify protocol + custom resolution can be combined simultaneously without losing protocol transport/BLE!
+    let ecCustomPlan = SiqiBikePreset.kove450RREasyConn.resolvePlan(
+        icon: .large,
+        videoMode: .transcode,
+        customProfile: rawCustom,
+        customResolutionEnabled: true
+    )
+    expect(SiqiBikePreset.kove450RREasyConn.transport == .easyConn
+           && ecCustomPlan.streamWidth == 800 && ecCustomPlan.streamHeight == 480
+           && ecCustomPlan.carPlayWidth == 798 && ecCustomPlan.carPlayHeight == 478
+           && ecCustomPlan.viewportTop == 20 && ecCustomPlan.viewportHeight == 460
+           && ecCustomPlan.widthPhysicalMM == 120,
+           "EasyConn + custom resolution must override dimensions while preserving EasyConn protocol")
+    let rallyCustomPlan = SiqiBikePreset.kove450Rally.resolvePlan(
+        icon: .large,
+        videoMode: .transcode,
+        customProfile: rawCustom,
+        customResolutionEnabled: true
+    )
+    expect(SiqiBikePreset.kove450Rally.usesThinkerBLE && SiqiBikePreset.kove450Rally.byteCatBLE
+           && rallyCustomPlan.streamWidth == 800 && rallyCustomPlan.streamHeight == 480,
+           "Rally + custom resolution must override dimensions while preserving BLE ByteCat handshake")
+    let rrDefaultPlan = SiqiBikePreset.kove450RR.resolvePlan(
+        icon: .large,
+        videoMode: .transcode,
+        customProfile: rawCustom,
+        customResolutionEnabled: false
+    )
+    expect(rrDefaultPlan.streamWidth == 1280 && rrDefaultPlan.streamHeight == 640
+           && rrDefaultPlan.carPlayWidth == 1280 && rrDefaultPlan.carPlayHeight == 560
+           && rrDefaultPlan.viewportTop == 78 && rrDefaultPlan.viewportHeight == 484,
+           "450RR default plan must remain untouched when customResolutionEnabled is false")
 
     // Verify custom 800x480 69B video header
     let header800 = SiqiKoveProtocol.videoFormatHeader(width: 800, height: 480)
