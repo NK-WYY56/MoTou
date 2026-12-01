@@ -63,8 +63,10 @@ public class KoveJpegClusterClient {
 
     // Yunmo window pacing
     private long yunmoSent = -1;
+    private long yunmoPendingSends = 0;
     private long yunmoAcked = -1;
     private boolean yunmoModeConfirmed = false;
+    private boolean yunmoSimpleNavi = false;
 
     // Erya ACK pacing
     private boolean eryaPermit = false;
@@ -146,13 +148,18 @@ public class KoveJpegClusterClient {
         updateStatus("JPEG 仪表输出已停止");
     }
 
+    public boolean isYunmoTransport() {
+        DiPlayConfigOptimizer.BikePresetSpec spec = activeSpec;
+        return spec != null && spec.transport == DiPlayConfigOptimizer.TRANSPORT_YUNMO;
+    }
+
     public boolean canSendNextFrame() {
         if (!isConnected()) return false;
         DiPlayConfigOptimizer.BikePresetSpec spec = activeSpec;
         if (spec == null) return false;
         synchronized (stateLock) {
             if (spec.transport == DiPlayConfigOptimizer.TRANSPORT_YUNMO) {
-                return (yunmoSent - yunmoAcked) < 2;
+                return !yunmoSimpleNavi && (yunmoSent + yunmoPendingSends - yunmoAcked) < 2;
             }
             if (spec.transport == DiPlayConfigOptimizer.TRANSPORT_ERYA) {
                 return eryaPermit;
@@ -167,26 +174,38 @@ public class KoveJpegClusterClient {
         OutputStream out = primaryOut;
         if (spec == null || out == null) return;
 
+        final long reservedFrameId;
+        final long reservedElapsedMs;
+        if (spec.transport == DiPlayConfigOptimizer.TRANSPORT_YUNMO) {
+            synchronized (stateLock) {
+                if (yunmoSimpleNavi || (yunmoSent + yunmoPendingSends - yunmoAcked) >= 2) return;
+                yunmoPendingSends++;
+                reservedFrameId = yunmoSent + yunmoPendingSends;
+            }
+            reservedElapsedMs = 0L;
+        } else {
+            synchronized (stateLock) {
+                if (!eryaPermit) return;
+                eryaPermit = false;
+                reservedElapsedMs = Math.max(0L, SystemClock.elapsedRealtime() - eryaBeganMs);
+            }
+            reservedFrameId = -1L;
+        }
+
         sendExecutor.execute(() -> {
-            if (!isConnected() || primaryOut != out) return;
-            try {
-                byte[] packet;
-                if (spec.transport == DiPlayConfigOptimizer.TRANSPORT_YUNMO) {
-                    long frameId;
-                    synchronized (stateLock) {
-                        if (yunmoSent - yunmoAcked >= 2) return;
-                        frameId = ++yunmoSent;
-                    }
-                    packet = KoveYunmoProtocol.jpeg(jpegBytes, frameId);
-                } else {
-                    long elapsedMs;
-                    synchronized (stateLock) {
-                        if (!eryaPermit) return;
-                        eryaPermit = false;
-                        elapsedMs = Math.max(0L, SystemClock.elapsedRealtime() - eryaBeganMs);
-                    }
-                    packet = KoveEryaProtocol.jpeg(jpegBytes, elapsedMs);
+            if (spec.transport == DiPlayConfigOptimizer.TRANSPORT_YUNMO) {
+                synchronized (stateLock) {
+                    yunmoPendingSends = Math.max(0L, yunmoPendingSends - 1L);
+                    if (!isConnected() || primaryOut != out || yunmoSimpleNavi) return;
+                    if (reservedFrameId > yunmoSent) yunmoSent = reservedFrameId;
                 }
+            } else if (!isConnected() || primaryOut != out) {
+                return;
+            }
+            try {
+                byte[] packet = (spec.transport == DiPlayConfigOptimizer.TRANSPORT_YUNMO)
+                        ? KoveYunmoProtocol.jpeg(jpegBytes, reservedFrameId)
+                        : KoveEryaProtocol.jpeg(jpegBytes, reservedElapsedMs);
                 out.write(packet);
                 out.flush();
                 sentFrames++;
@@ -244,15 +263,19 @@ public class KoveJpegClusterClient {
 
         synchronized (stateLock) {
             yunmoSent = -1;
+            yunmoPendingSends = 0;
             yunmoAcked = -1;
             yunmoModeConfirmed = false;
+            yunmoSimpleNavi = false;
         }
 
         Thread reader = new Thread(() -> {
+            int[] pushback = new int[]{-1};
             try {
                 InputStream in = sock.getInputStream();
                 while (running.get() && primarySocket == sock && !sock.isClosed()) {
-                    KoveYunmoProtocol.Frame f = KoveYunmoProtocol.readFrame(in);
+                    KoveYunmoProtocol.Frame f = KoveYunmoProtocol.readFrame(
+                            in, true, pushback, msg -> Log.w(TAG, msg));
                     synchronized (stateLock) {
                         if (f.command == 0x32 || f.command == 0x33) {
                             int[] dims = KoveYunmoProtocol.parseDimensions(f.payload);
@@ -260,11 +283,23 @@ public class KoveJpegClusterClient {
                                 negotiatedWidth = dims[0];
                                 negotiatedHeight = dims[1];
                             }
+                            if (f.command == 0x33) {
+                                yunmoModeConfirmed = true;
+                                yunmoSent = -1;
+                                yunmoPendingSends = 0;
+                                yunmoAcked = -1;
+                            }
                         } else if (f.command == 0xA0 && f.payload.length > 0) {
                             int op = f.payload[0] & 0xFF;
                             if (op == 6) {
                                 yunmoModeConfirmed = true;
-                            } else if (op == 2 || op == 5) {
+                                yunmoSimpleNavi = false;
+                                yunmoSent = -1;
+                                yunmoPendingSends = 0;
+                                yunmoAcked = -1;
+                            } else if (op == 5) {
+                                yunmoSimpleNavi = true;
+                            } else if (op == 2) {
                                 closeSockets();
                                 break;
                             } else {
@@ -290,23 +325,34 @@ public class KoveJpegClusterClient {
 
         primaryOut.write(KoveYunmoProtocol.simple(0xB0, new byte[]{1, 0, 1}));
         primaryOut.flush();
-        for (int i = 0; i < 3 && running.get(); i++) {
+        for (int i = 0; i < 3 && running.get() && !sock.isClosed(); i++) {
+            synchronized (stateLock) {
+                if (yunmoModeConfirmed) break;
+            }
             primaryOut.write(KoveYunmoProtocol.simple(0xA0, new byte[]{6}));
             primaryOut.flush();
             synchronized (stateLock) {
-                if (!yunmoModeConfirmed) stateLock.wait(1500);
+                if (!yunmoModeConfirmed) stateLock.wait(2000);
                 if (yunmoModeConfirmed) break;
             }
         }
 
-        long deadline = SystemClock.elapsedRealtime() + 3000L;
+        boolean confirmed;
         synchronized (stateLock) {
-            while (running.get() && !yunmoModeConfirmed && SystemClock.elapsedRealtime() < deadline) {
-                stateLock.wait(300);
+            confirmed = yunmoModeConfirmed;
+        }
+        if (!confirmed && running.get() && !sock.isClosed()) {
+            Log.i(TAG, "Yunmo A0{6}/0x33 not confirmed, trying B0{7}+A0{7} mirror mode");
+            primaryOut.write(KoveYunmoProtocol.simple(0xB0, new byte[]{7}));
+            primaryOut.write(KoveYunmoProtocol.simple(0xA0, new byte[]{7}));
+            primaryOut.flush();
+            synchronized (stateLock) {
+                stateLock.wait(2000);
             }
-            if (!yunmoModeConfirmed) {
-                throw new IOException("Yunmo 未确认投屏模式，请确认仪表处于互联页面");
-            }
+        }
+
+        if (!running.get() || sock.isClosed()) {
+            throw new IOException("Yunmo 仪表连接已关闭");
         }
 
         connected = true;

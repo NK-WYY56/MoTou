@@ -40,5 +40,6 @@ android {
 dependencies {
     implementation(project(":common"))
     implementation(project(":shared"))
+    implementation(libs.androidx.core.ktx)
     testImplementation(libs.junit)
 }

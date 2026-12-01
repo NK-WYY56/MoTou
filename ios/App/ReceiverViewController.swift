@@ -46,11 +46,19 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     private var liveCanvasSize: (width: Int, height: Int) = (1280, 560)
     private var liveStreamSize: (width: Int, height: Int) = (1280, 640)
     private var sessionHasVehicleButton = false
+    private var shownProjectionPromptForSession = false
     private var lines: [String] = []
 
     // Persisted settings (Kove 450RR / Rally / 800X / 625X / Erya + custom resolution tuner)
+    var lastBuiltInBikePreset: SiqiBikePreset = .kove450RR
     var selectedBikePreset: SiqiBikePreset = .kove450RR {
-        didSet { UserDefaults.standard.set(selectedBikePreset.rawValue, forKey: "siqiBikePreset") }
+        didSet {
+            UserDefaults.standard.set(selectedBikePreset.rawValue, forKey: "siqiBikePreset")
+            if selectedBikePreset != .custom {
+                lastBuiltInBikePreset = selectedBikePreset
+                UserDefaults.standard.set(selectedBikePreset.rawValue, forKey: "siqiLastBuiltInBikePreset")
+            }
+        }
     }
     var isPhoneMirrorMode: Bool = false {
         didSet { UserDefaults.standard.set(isPhoneMirrorMode, forKey: "motouPhoneMirrorModeV1") }
@@ -125,6 +133,8 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     private let clusterTitleLabel = UILabel()
     private let clusterDescLabel = SiqiStyle.makeSecondaryLabel("", size: 13)
     private let clusterStatsLabel = SiqiStyle.makeSecondaryLabel("", size: 12)
+    private let clusterGuideBanner = UIView()
+    private let clusterGuideLabel = UILabel()
     private let wifiSSIDField = UITextField()
     private let wifiSpaceWarningRow = UIStackView()
     private let wifiSpaceWarningLabel = SiqiStyle.makeSecondaryLabel("⚠️ 检测到热点名称包含空格，思骑仪表热点通常不含空格", size: 12)
@@ -250,6 +260,11 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
 
     private func loadPersistedSettings() {
         let d = UserDefaults.standard
+        if let rawLastBuiltIn = d.object(forKey: "siqiLastBuiltInBikePreset") as? Int,
+           let lastBuiltIn = SiqiBikePreset(rawValue: rawLastBuiltIn),
+           lastBuiltIn != .custom {
+            lastBuiltInBikePreset = lastBuiltIn
+        }
         if let rawBike = d.object(forKey: "siqiBikePreset") as? Int,
            let bike = SiqiBikePreset(rawValue: rawBike) {
             selectedBikePreset = bike
@@ -360,6 +375,25 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
 
         clusterStatsLabel.isHidden = true
         card.stack.addArrangedSubview(clusterStatsLabel)
+
+        clusterGuideBanner.isHidden = true
+        clusterGuideBanner.backgroundColor = SiqiStyle.accent.withAlphaComponent(0.14)
+        clusterGuideBanner.layer.cornerRadius = 11
+        clusterGuideBanner.layer.cornerCurve = .continuous
+        clusterGuideBanner.layer.borderWidth = 1
+        clusterGuideBanner.layer.borderColor = SiqiStyle.accent.withAlphaComponent(0.45).cgColor
+        clusterGuideLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        clusterGuideLabel.textColor = SiqiStyle.accent
+        clusterGuideLabel.numberOfLines = 0
+        clusterGuideLabel.translatesAutoresizingMaskIntoConstraints = false
+        clusterGuideBanner.addSubview(clusterGuideLabel)
+        NSLayoutConstraint.activate([
+            clusterGuideLabel.topAnchor.constraint(equalTo: clusterGuideBanner.topAnchor, constant: 9),
+            clusterGuideLabel.bottomAnchor.constraint(equalTo: clusterGuideBanner.bottomAnchor, constant: -9),
+            clusterGuideLabel.leadingAnchor.constraint(equalTo: clusterGuideBanner.leadingAnchor, constant: 12),
+            clusterGuideLabel.trailingAnchor.constraint(equalTo: clusterGuideBanner.trailingAnchor, constant: -12)
+        ])
+        card.stack.addArrangedSubview(clusterGuideBanner)
 
         wifiSSIDField.text = clusterWiFiSSID
         wifiSSIDField.placeholder = "当前仪表 Wi-Fi 名称（如 CQKY_xxxx，自动记住）"
@@ -528,6 +562,17 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     private func wireCallbacks() {
         receiver.onLog = { [weak self] in self?.log($0) }
         receiver.onControlConnected = { [weak self] in self?.sameDevice.didConnectControl() }
+        receiver.onControlEndedBeforeRecord = { [weak self] verified in
+            guard let self, self.running else { return }
+            if verified {
+                self.log("⚠️ Pair-Verify 已通过但系统随即关闭控制连接 (EOF)，请前往 iPhone「设置 › 通用 › CarPlay 车载 › 摩投」点击「忽略此车」后重连")
+                if !self.displayedVideo {
+                    self.sessionTitleLabel.text = "CarPlay 控制连接在认证后被系统断开"
+                    self.sessionTitleLabel.textColor = SiqiStyle.warning
+                    self.sessionDescLabel.text = "请前往 iPhone「设置 › 通用 › CarPlay 车载 › 摩投」点「忽略此车」，然后返回摩投重新连接。"
+                }
+            }
+        }
         receiver.onFailure = { [weak self] in self?.stop() }
         receiver.onSiqiSnapshot = { [weak self] snapshot in
             guard let self else { return }
@@ -538,6 +583,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
                     status: .ok,
                     note: "ctrl=\(snapshot.controlConnected ? 1 : 0) vid=\(snapshot.videoActive ? 1 : 0)"
                 )
+                self.maybeShowProjectionEntryPrompt()
             }
             self.refreshClusterCard()
             self.refreshHeaderAndCarPlayCard()
@@ -564,7 +610,9 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
                     self.networkStartupTask?.cancel()
                     self.networkStartupTask = nil
                     self.log("CarPlay 视频流已就绪并送入显示层")
+                    self.refreshClusterCard()
                     self.refreshHeaderAndCarPlayCard()
+                    self.maybeShowProjectionEntryPrompt()
                 }
             } catch {
                 self.log("本机预览显示异常：\(error.localizedDescription)")
@@ -680,6 +728,12 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
                 clusterDescLabel.text = "请开启车辆电源并连接思骑仪表 Wi-Fi（默认密码 12345678）"
             }
             clusterStatsLabel.isHidden = true
+        }
+
+        let showGuide = running && (clusterSnapshot.controlConnected || clusterSnapshot.videoActive || displayedVideo || mirrorBroadcastActive)
+        clusterGuideBanner.isHidden = !showGuide
+        if showGuide {
+            clusterGuideLabel.text = "💡 \(selectedBikePreset.clusterProjectionGuideText)"
         }
 
         wifiSSIDField.isEnabled = !running
@@ -978,6 +1032,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         liveStreamSize = (plan.streamWidth, plan.streamHeight)
         if isKeepAliveEnabled { _ = keepAlive.start() }
         running = true
+        shownProjectionPromptForSession = false
         mirrorSessionActive = true
         mirrorBroadcastActive = false
         clusterSnapshot = .idle
@@ -991,12 +1046,19 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             onSnapshot: { [weak self] snap in
                 guard let self else { return }
                 self.clusterSnapshot = snap
+                if snap.controlConnected || snap.videoActive {
+                    self.maybeShowProjectionEntryPrompt()
+                }
                 self.refreshClusterCard()
                 self.refreshHeaderAndCarPlayCard()
             },
             onBroadcastStateChanged: { [weak self] broadcasting in
                 guard let self else { return }
                 self.mirrorBroadcastActive = broadcasting
+                if broadcasting {
+                    self.maybeShowProjectionEntryPrompt()
+                }
+                self.refreshClusterCard()
                 self.refreshHeaderAndCarPlayCard()
             },
             onLog: { [weak self] in self?.log($0) }
@@ -1298,6 +1360,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         sessionHasVehicleButton = CarPlayInfo.vehicleButtonSize(in: config) != nil
         if isKeepAliveEnabled { keepAlive.start() }
         running = true
+        shownProjectionPromptForSession = false
         cancelWiFiLeaveStopTimer()
         startWiFiLeavePollingIfNeeded()
         handlebar.setSessionActive(true)
@@ -1337,6 +1400,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         waitingForNetwork = false
         clearStartupHint()
         running = false
+        shownProjectionPromptForSession = false
         mirrorSessionActive = false
         mirrorBroadcastActive = false
         handlebar.setSessionActive(false)
@@ -1556,6 +1620,27 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     }
 
     private var hasCheckedFirstLaunchGuide = false
+
+    private func maybeShowProjectionEntryPrompt() {
+        guard running, !shownProjectionPromptForSession else { return }
+        shownProjectionPromptForSession = true
+        guard !UserDefaults.standard.bool(forKey: "motouSuppressProjectionEntryPopupV1") else { return }
+        guard UIApplication.shared.applicationState == .active,
+              presentedViewController == nil,
+              fullscreenContainer == nil else { return }
+
+        let guideText = selectedBikePreset.clusterProjectionGuideText
+        let alert = UIAlertController(
+            title: "已连接 · 请手动进入仪表投屏模式",
+            message: guideText,
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "我知道了", style: .default))
+        alert.addAction(UIAlertAction(title: "不再弹窗（仅首页提示）", style: .cancel) { _ in
+            UserDefaults.standard.set(true, forKey: "motouSuppressProjectionEntryPopupV1")
+        })
+        present(alert, animated: true)
+    }
 
     private func maybeShowFirstLaunchGuideOnLaunch() {
         guard !hasCheckedFirstLaunchGuide else { return }
@@ -1803,6 +1888,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             videoSurface.resumeAfterBackground(skippedFrames: skippedLocalVideo)
             skippedLocalVideo = false
             if isKeepAliveEnabled { keepAlive.start() }
+            receiver.forceSiqiKeyframe()
         }
         controllerSnapshot = handlebar.currentSnapshot()
         tryAutoFillSSIDIfEmpty()
@@ -1841,13 +1927,26 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         NSLog("[MoTou] %@", message)
     }
 
-    /// 优先加载打包的凯越 KOVE 车标（120×120 PNG），兜底绘制纯色圆角图标。
+    /// 优先加载打包的凯越 KOVE 车标（120×120 PNG）；若 Xcode 将其压缩为 CgBI，则经 UIImage 重编码为标准 8-bit PNG；兜底绘制图标。
     private static let koveOEMIconPNG: Data? = {
-        if let url = Bundle.main.url(forResource: "kove-badge", withExtension: "png"),
-           let data = try? Data(contentsOf: url), !data.isEmpty {
-            return data
-        }
         let size = CGSize(width: 120, height: 120)
+        if let url = Bundle.main.url(forResource: "kove-badge", withExtension: "png") {
+            if let raw = try? Data(contentsOf: url),
+               CarPlayInfo.standardSquarePNGSize(raw) != nil {
+                return raw
+            }
+            if let image = UIImage(contentsOfFile: url.path) {
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1
+                format.opaque = false
+                let rendered = UIGraphicsImageRenderer(size: size, format: format).pngData { _ in
+                    image.draw(in: CGRect(origin: .zero, size: size))
+                }
+                if CarPlayInfo.standardSquarePNGSize(rendered) != nil {
+                    return rendered
+                }
+            }
+        }
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true

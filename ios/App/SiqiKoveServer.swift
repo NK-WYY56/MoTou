@@ -154,16 +154,49 @@ enum SiqiClusterTransport: Int, Sendable {
 enum SiqiBikePreset: Int, CaseIterable, Sendable {
     case kove450RR = 0
     case kove450RREasyConn = 6
+    case easyConnUniversal = 7
     case kove450Rally = 2
     case kove800X = 3
     case kove625X = 4
     case koveErya = 5
     case custom = 1
 
+    /// 所有内置车型连接协议（不含「自定义分辨率」，二者在设置中严格互斥）。
+    static var builtInProtocolPresets: [SiqiBikePreset] {
+        allCases.filter { $0 != .custom }
+    }
+
+    var isCustomResolutionMode: Bool {
+        self == .custom
+    }
+
+    /// 连接成功后引导用户手动进入仪表投屏模式的提示语（如 450RR 长按左侧手把上键）。
+    var clusterProjectionGuideText: String {
+        switch self {
+        case .kove450RR:
+            return "450RR 仪表已连接！若仪表仍在常规骑行界面，请长按左侧手把「上键」手动进入投屏模式。"
+        case .kove450RREasyConn:
+            return "450RR 亿联仪表已连接！若仪表未自动切屏，请长按左侧手把「上键」或进入仪表「手机互联」页面。"
+        case .easyConnUniversal:
+            return "亿连仪表已连接！若未自动进入全屏投屏，请在仪表端手动进入「手机互联 / 投屏」页面。"
+        case .kove450Rally:
+            return "450 Rally 已连接！请长按左侧手把「上键」确认并进入全屏投屏模式。"
+        case .kove800X:
+            return "800X 仪表已连接！若仍在常规骑行界面，请长按左侧手把「上键」或切至仪表投屏页。"
+        case .kove625X:
+            return "625X 仪表已连接！若未显示画面，请在仪表菜单手动进入「导航投屏」界面。"
+        case .koveErya:
+            return "尔雅仪表已连接！请在仪表端手动进入「导航投屏」界面查看画面。"
+        case .custom:
+            return "自定义思骑仪表已连接！若仪表仍在常规骑行界面，请通过手把按键（如长按左侧上键）手动切入投屏模式。"
+        }
+    }
+
     var title: String {
         switch self {
         case .kove450RR: return "凯越 450RR（思骑仪表）"
         case .kove450RREasyConn: return "凯越 450RR（亿联仪表）"
+        case .easyConnUniversal: return "通用亿连 / CarbitLink 仪表（PXC 自适应）"
         case .kove450Rally: return "凯越 450 Rally（思骑）"
         case .kove800X: return "凯越 800X（思骑竖屏）"
         case .kove625X: return "凯越 625X（Yunmo Wi-Fi）"
@@ -176,6 +209,7 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
         switch self {
         case .kove450RR: return "450RR 思骑"
         case .kove450RREasyConn: return "450RR 亿联"
+        case .easyConnUniversal: return "通用亿连"
         case .kove450Rally: return "450 Rally"
         case .kove800X: return "凯越 800X"
         case .kove625X: return "凯越 625X"
@@ -190,14 +224,16 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
             return "思骑 H.264 · 直角无圆角黑边 · 四边等距留白 · 1:1 图标比例矫正"
         case .kove450RREasyConn:
             return "亿联 / EasyConn (PXC) H.264 投屏 · 自动发现 _EasyConn._tcp 或网关 10930 探测"
+        case .easyConnUniversal:
+            return "支持春风 / 极核 / 无极 / 钱江 / 赛科龙等所有亿连 PXC 仪表 · 按仪表协商分辨率自适应"
         case .kove450Rally:
             return "1280×640 思骑 H.264 + 蓝牙分包握手（连后请在仪表长按上键确认）"
         case .kove800X:
             return "600×1024 竖屏思骑 H.264 + 蓝牙握手 · 原生竖屏无裁剪"
         case .kove625X:
-            return "640×480 Yunmo TCP 8200 JPEG @ 10 FPS · 默认网关 192.168.4.1"
+            return "640×480 Yunmo TCP 8200 JPEG @ 最高 20 FPS · ACK 自适应流控 · 默认网关 192.168.4.1"
         case .koveErya:
-            return "640×480 官方 Erya TCP 11111/11113 JPEG 420 · 默认 192.168.4.1"
+            return "525X / 500X / 450R / 321RR 等凯越官方尔雅仪表 · Erya TCP 11111/11113 JPEG 420"
         case .custom:
             return "手动调节仪表推流宽高、CarPlay 画布与视口偏移，适配其他思骑仪表并支持导出"
         }
@@ -205,7 +241,7 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
 
     var transport: SiqiClusterTransport {
         switch self {
-        case .kove450RREasyConn: return .easyConn
+        case .kove450RREasyConn, .easyConnUniversal: return .easyConn
         case .kove625X: return .yunmo
         case .koveErya: return .erya
         case .kove450RR, .kove450Rally, .kove800X, .custom: return .thinkerRide
@@ -220,12 +256,15 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
         self == .kove450Rally
     }
 
-    var defaultTargetIP: String { self == .kove450RREasyConn ? "" : "192.168.4.1" }
+    var defaultTargetIP: String {
+        (self == .kove450RREasyConn || self == .easyConnUniversal) ? "" : "192.168.4.1"
+    }
 
     var targetFPS: Int {
         switch self {
-        case .kove625X, .koveErya: return 10
-        case .kove450RR, .kove450RREasyConn, .kove450Rally, .kove800X, .custom: return 30
+        case .kove625X: return 20
+        case .koveErya: return 15
+        case .kove450RR, .kove450RREasyConn, .easyConnUniversal, .kove450Rally, .kove800X, .custom: return 30
         }
     }
 
@@ -235,7 +274,7 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
         case .kove800X: return 600
         case .kove625X, .koveErya: return 640
         case .kove450RR: return 2560
-        case .kove450RREasyConn, .kove450Rally, .custom: return 1280
+        case .kove450RREasyConn, .easyConnUniversal, .kove450Rally, .custom: return 1280
         }
     }
 
@@ -244,7 +283,7 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
         case .kove800X: return 1024
         case .kove625X, .koveErya: return 480
         case .kove450RR: return 1120
-        case .kove450RREasyConn, .kove450Rally, .custom: return 640
+        case .kove450RREasyConn, .easyConnUniversal, .kove450Rally, .custom: return 640
         }
     }
 
@@ -263,7 +302,7 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
         switch self {
         case .kove800X: return 600
         case .kove625X, .koveErya: return 640
-        case .kove450RR, .kove450RREasyConn, .kove450Rally, .custom: return SiqiKoveProtocol.width
+        case .kove450RR, .kove450RREasyConn, .easyConnUniversal, .kove450Rally, .custom: return SiqiKoveProtocol.width
         }
     }
 
@@ -271,16 +310,17 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
         switch self {
         case .kove800X: return 1024
         case .kove625X, .koveErya: return 480
-        case .kove450RR, .kove450RREasyConn, .kove450Rally, .custom: return SiqiKoveProtocol.height
+        case .kove450RR, .kove450RREasyConn, .easyConnUniversal, .kove450Rally, .custom: return SiqiKoveProtocol.height
         }
     }
 
-    var oemLabel: String { "KOVE" }
-    var manufacturer: String { "Kove" }
+    var oemLabel: String { self == .easyConnUniversal ? "MOTOU" : "KOVE" }
+    var manufacturer: String { self == .easyConnUniversal ? "MoTou" : "Kove" }
     var modelName: String {
         switch self {
         case .kove450RR: return "Kove-450RR-CarPlay"
         case .kove450RREasyConn: return "Kove-450RR-EasyConn"
+        case .easyConnUniversal: return "MoTou-EasyConn-PXC"
         case .kove450Rally: return "Kove-450Rally-CarPlay"
         case .kove800X: return "Kove-800X-CarPlay"
         case .kove625X: return "Kove-625X-CarPlay"
@@ -296,7 +336,7 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
         customProfile: SiqiCustomDisplayProfile
     ) -> SiqiResolvedDisplayPlan {
         switch self {
-        case .kove450RR, .kove450RREasyConn, .kove450Rally, .kove800X, .kove625X, .koveErya:
+        case .kove450RR, .kove450RREasyConn, .easyConnUniversal, .kove450Rally, .kove800X, .kove625X, .koveErya:
             let canvas = carPlayCanvasSize(for: icon, videoMode: videoMode)
             let vp = viewportRect(for: videoMode)
             let sa = airPlaySafeArea(for: videoMode)
@@ -357,7 +397,7 @@ enum SiqiBikePreset: Int, CaseIterable, Sendable {
             case .kove450RR:
                 return (Self.scaleEven(baseWidth, percent: icon.scalePercent),
                         Self.scaleEven(baseHeight, percent: icon.scalePercent))
-            case .kove450RREasyConn, .kove450Rally:
+            case .kove450RREasyConn, .easyConnUniversal, .kove450Rally:
                 switch icon {
                 case .xl: return (1024, 512)
                 case .large: return (1280, 640)

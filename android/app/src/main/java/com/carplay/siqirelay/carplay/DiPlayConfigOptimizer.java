@@ -16,6 +16,7 @@ public class DiPlayConfigOptimizer {
     private static final String DIPLAY_PREFS = "xcertplay_airplay";
     private static final String LOCAL_PREF = "carplay_optimizer_prefs";
     private static final String KEY_BIKE_MODEL = "bike_model_preset";
+    private static final String KEY_LAST_PROTOCOL_MODEL = "last_protocol_bike_model_v1";
     private static final String KEY_ICON_MODE = "icon_size_mode";
     private static final String KEY_DEFAULTS_SEEDED = "defaults_seeded_v7";
     private static final String KEY_AUDIO_HEADSET_SEEDED = "audio_headset_default_seeded_v1";
@@ -53,6 +54,7 @@ public class DiPlayConfigOptimizer {
     public static final int MODEL_KOVE_625X = 4;
     public static final int MODEL_KOVE_ERYA = 5;
     public static final int MODEL_KOVE_450RR_EASYCONN = 6;
+    public static final int MODEL_GENERIC_EASYCONN = 7;
 
     // Icon size presets (on 450RR 2560x1120 base: 1024x448 / 1280x560 / 1536x672, all 16px-aligned)
     public static final int ICON_MODE_XL = 0;       // 40%, 100mm -> Largest icons & lowest latency
@@ -79,6 +81,7 @@ public class DiPlayConfigOptimizer {
         public final String oemLabel;
         public final String manufacturer;
         public final String modelName;
+        public final String projectionEntryGuide;
 
         BikePresetSpec(
                 int id,
@@ -99,7 +102,8 @@ public class DiPlayConfigOptimizer {
                 boolean disableSafeAreaSquareCorners,
                 String oemLabel,
                 String manufacturer,
-                String modelName
+                String modelName,
+                String projectionEntryGuide
         ) {
             this.id = id;
             this.title = title;
@@ -120,6 +124,7 @@ public class DiPlayConfigOptimizer {
             this.oemLabel = oemLabel;
             this.manufacturer = manufacturer;
             this.modelName = modelName;
+            this.projectionEntryGuide = projectionEntryGuide;
         }
     }
 
@@ -221,7 +226,8 @@ public class DiPlayConfigOptimizer {
                     p.viewportTop, p.viewportHeight,
                     1.000f,
                     p.disableSafeAreaSquareCorners,
-                    "MOTOU", "MoTou", "MoTou-Custom-Cluster"
+                    "MOTOU", "MoTou", "MoTou-Custom-Cluster",
+                    "自定义思骑仪表已连接！若仪表仍在常规骑行界面，请通过手把按键（如长按左侧上键）手动切入仪表投屏模式。"
             );
         }
 
@@ -267,7 +273,8 @@ public class DiPlayConfigOptimizer {
                     78, 484,
                     1.000f,
                     true,
-                    "KOVE", "Kove", "Kove-450RR-CarPlay"
+                    "KOVE", "Kove", "Kove-450RR-CarPlay",
+                    "450RR 仪表已连接！若仪表仍在常规骑行界面，请长按左侧手把「上键」手动进入投屏模式。"
             ),
             new BikePresetSpec(
                     MODEL_KOVE_450RR_EASYCONN,
@@ -279,7 +286,21 @@ public class DiPlayConfigOptimizer {
                     0, 640,
                     1.000f,
                     true,
-                    "KOVE", "Kove", "Kove-450RR-EasyConn"
+                    "KOVE", "Kove", "Kove-450RR-EasyConn",
+                    "450RR 亿联仪表已连接！若仪表未自动切屏，请长按左侧手把「上键」或进入仪表「手机互联」页面。"
+            ),
+            new BikePresetSpec(
+                    MODEL_GENERIC_EASYCONN,
+                    "通用亿连 / CarbitLink 仪表（PXC 自适应）",
+                    "支持春风 / 极核 / 无极 / 钱江 / 赛科龙等所有亿连 PXC 仪表 · 按仪表协商分辨率自适应",
+                    TRANSPORT_EASYCONN, false, false, "", 30,
+                    1280, 640,
+                    1280, 640,
+                    0, 640,
+                    1.000f,
+                    true,
+                    "MOTOU", "MoTou", "MoTou-EasyConn-PXC",
+                    "亿连仪表已连接！若未自动进入全屏投屏，请在仪表端手动进入「手机互联 / 投屏」页面。"
             ),
             new BikePresetSpec(
                     MODEL_KOVE_450_RALLY,
@@ -291,7 +312,8 @@ public class DiPlayConfigOptimizer {
                     0, 640,
                     1.000f,
                     true,
-                    "KOVE", "Kove", "Kove-450Rally"
+                    "KOVE", "Kove", "Kove-450Rally",
+                    "450 Rally 已连接！请长按左侧手把「上键」确认并进入全屏投屏模式。"
             ),
             new BikePresetSpec(
                     MODEL_KOVE_800X,
@@ -303,31 +325,34 @@ public class DiPlayConfigOptimizer {
                     0, 1024,
                     1.000f,
                     true,
-                    "KOVE", "Kove", "Kove-800X"
+                    "KOVE", "Kove", "Kove-800X",
+                    "800X 仪表已连接！若仍在常规骑行界面，请长按左侧手把「上键」或切至仪表投屏页。"
             ),
             new BikePresetSpec(
                     MODEL_KOVE_625X,
                     "凯越 625X（实验）",
-                    "Yunmo JPEG TCP 8200 @ 10 FPS · 默认仪表 IP 192.168.4.1（尺寸由仪表协商）",
-                    TRANSPORT_YUNMO, false, false, "192.168.4.1", 10,
+                    "Yunmo JPEG TCP 8200 @ 最高 20 FPS · ACK 自适应流控 · 默认网关 192.168.4.1",
+                    TRANSPORT_YUNMO, false, false, "192.168.4.1", 20,
                     640, 480,
                     640, 480,
                     0, 480,
                     1.000f,
                     true,
-                    "KOVE", "Kove", "Kove-625X"
+                    "KOVE", "Kove", "Kove-625X",
+                    "625X 仪表已连接！若未显示画面，请在仪表菜单手动进入「导航投屏」界面。"
             ),
             new BikePresetSpec(
                     MODEL_KOVE_ERYA,
-                    "凯越官方仪表 Erya（实验）",
-                    "Erya JPEG 420 TCP 11111/11113 @ 10 FPS · 按仪表二维码 IP/端口连接",
-                    TRANSPORT_ERYA, false, false, "", 10,
+                    "凯越官方仪表（Erya Wi-Fi）",
+                    "525X / 500X / 450R / 321RR 等凯越官方尔雅仪表 · Erya TCP 11111/11113 JPEG 420",
+                    TRANSPORT_ERYA, false, false, "", 15,
                     640, 480,
                     640, 480,
                     0, 480,
                     1.000f,
                     true,
-                    "KOVE", "Kove", "Kove-Erya"
+                    "KOVE", "Kove", "Kove-Erya",
+                    "尔雅仪表已连接！请在仪表端手动进入「导航投屏」界面查看画面。"
             )
     };
 
@@ -371,6 +396,8 @@ public class DiPlayConfigOptimizer {
     public static BikePresetSpec[] getAllPresets(Context ctx) {
         return new BikePresetSpec[]{
                 findBuiltInPreset(MODEL_KOVE_450RR),
+                findBuiltInPreset(MODEL_KOVE_450RR_EASYCONN),
+                findBuiltInPreset(MODEL_GENERIC_EASYCONN),
                 findBuiltInPreset(MODEL_KOVE_450_RALLY),
                 findBuiltInPreset(MODEL_KOVE_800X),
                 findBuiltInPreset(MODEL_KOVE_625X),
@@ -411,6 +438,24 @@ public class DiPlayConfigOptimizer {
         return MODEL_KOVE_450RR;
     }
 
+    public static BikePresetSpec[] getBuiltInProtocolPresets() {
+        return PRESETS.clone();
+    }
+
+    public static boolean isCustomResolutionMode(Context ctx) {
+        return getBikeModelPreset(ctx) == MODEL_CUSTOM;
+    }
+
+    public static int getLastBuiltInBikeModelPreset(Context ctx) {
+        if (ctx == null) return MODEL_KOVE_450RR;
+        int val = ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
+                .getInt(KEY_LAST_PROTOCOL_MODEL, MODEL_KOVE_450RR);
+        for (BikePresetSpec spec : PRESETS) {
+            if (spec.id == val) return val;
+        }
+        return MODEL_KOVE_450RR;
+    }
+
     public static void setBikeModelPreset(Context ctx, int modelId) {
         int safeId = MODEL_KOVE_450RR;
         if (modelId == MODEL_CUSTOM) {
@@ -423,10 +468,13 @@ public class DiPlayConfigOptimizer {
                 }
             }
         }
-        ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
+        SharedPreferences.Editor ed = ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
                 .edit()
-                .putInt(KEY_BIKE_MODEL, safeId)
-                .apply();
+                .putInt(KEY_BIKE_MODEL, safeId);
+        if (safeId != MODEL_CUSTOM) {
+            ed.putInt(KEY_LAST_PROTOCOL_MODEL, safeId);
+        }
+        ed.apply();
     }
 
     public static String getKoveTargetIp(Context ctx) {

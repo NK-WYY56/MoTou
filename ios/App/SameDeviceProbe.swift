@@ -77,18 +77,30 @@ final class SameDeviceProbe {
         SiqiDiagnosticLogger.shared.mark(.rtspConnected, status: .ok, note: "控制连接到达")
         stage(CWL("CarPlay 控制连接已建立，正在协商会话"))
     }
-    private func requestSession(_ configuration: ReceiverConfiguration, retryIndex: Int = 0) throws {
+    static func retryChannels(primary: UInt8) -> [UInt8] {
+        if primary >= 36 {
+            return [primary, 6, 1, 11]
+        }
+        var out: [UInt8] = [primary, 36]
+        for ch: UInt8 in [6, 1, 11] where ch != primary {
+            out.append(ch)
+        }
+        return Array(out.prefix(4))
+    }
+
+    private func requestSession(_ configuration: ReceiverConfiguration, retryIndex: Int = 0, channelOverride: UInt8? = nil) throws {
+        let channel = channelOverride ?? configuration.wifiChannel
         let wifi = try AccessoryMessages.WiFi(
             ssid: configuration.ssid,
             password: configuration.password,
-            channel: configuration.wifiChannel
+            channel: channel
         )
         let pwdMode = configuration.password.isEmpty ? "open" : "len=\(configuration.password.utf8.count)"
         let hasSpace = configuration.ssid.contains(" ") || configuration.ssid.contains("\u{3000}")
-        onLog?("0x4301 参数(#\(retryIndex + 1)): addr=\(configuration.address):\(configuration.port) ssid=「\(configuration.ssid)」(bytes=\(configuration.ssid.utf8.count), space=\(hasSpace)) pwd=\(pwdMode) ch=\(configuration.wifiChannel)")
+        onLog?("0x4301 参数(#\(retryIndex + 1)): addr=\(configuration.address):\(configuration.port) ssid=「\(configuration.ssid)」(bytes=\(configuration.ssid.utf8.count), space=\(hasSpace)) pwd=\(pwdMode) ch=\(channel)")
         try send(AccessoryMessages.startSession(address: configuration.address, port: configuration.port,
             deviceID: configuration.deviceID, wifi: wifi))
-        SiqiDiagnosticLogger.shared.mark(.sessionRequested, status: .ok, note: "\(configuration.address):\(configuration.port) #\(retryIndex + 1)")
+        SiqiDiagnosticLogger.shared.mark(.sessionRequested, status: .ok, note: "\(configuration.address):\(configuration.port) #\(retryIndex + 1) ch=\(channel)")
     }
     private func stage(_ message: String) { onLog?(message); onStage?(message) }
     private func finish(_ message: String) { onLog?(message); stop(); onFinished?(message) }
@@ -200,13 +212,15 @@ final class SameDeviceProbe {
             onLog?("0x4300 原始分组: \(groupDetails.joined(separator: " "))")
             SiqiDiagnosticLogger.shared.setCarPlayAvailability(t0: t0, t1: t1)
             if controlConnected || (!expectsLocalControl && requested) { return }
-            try requestSession(configuration, retryIndex: 0)
+            let channels = Self.retryChannels(primary: configuration.wifiChannel)
+            try requestSession(configuration, retryIndex: 0, channelOverride: channels.first)
             if !requested && expectsLocalControl {
                 let run = generation
                 for (idx, delay) in [3.0, 6.0, 9.0].enumerated() {
+                    let retryCh = channels[min(idx + 1, channels.count - 1)]
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                         guard let self, self.active, self.generation == run, !self.controlConnected else { return }
-                        do { try self.requestSession(configuration, retryIndex: idx + 1) }
+                        do { try self.requestSession(configuration, retryIndex: idx + 1, channelOverride: retryCh) }
                         catch { self.finish(CWL("会话重试失败：{1}", [String(describing: error)])) }
                     }
                 }

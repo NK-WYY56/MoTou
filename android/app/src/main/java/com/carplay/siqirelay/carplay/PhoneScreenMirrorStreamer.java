@@ -50,6 +50,7 @@ public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControl
     private volatile String statusText = "未开启手机镜像";
     private int activeWidth = CarPlayVirtualPipeline.WIDTH;
     private int activeHeight = CarPlayVirtualPipeline.HEIGHT;
+    private int activeFps = CarPlayVirtualPipeline.FPS;
     private boolean activeJpegMode = false;
 
     private MediaProjection mediaProjection;
@@ -152,7 +153,10 @@ public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControl
         int h = wantJpeg && jpegClusterClient != null && jpegClusterClient.getNegotiatedHeight() > 0
                 ? jpegClusterClient.getNegotiatedHeight()
                 : (wantEasyConn && easyConnServer.getNegotiatedHeight() > 0 ? easyConnServer.getNegotiatedHeight() : preset.streamHeight);
-        if (w == activeWidth && h == activeHeight && wantJpeg == activeJpegMode) {
+        int fps = wantEasyConn && easyConnServer.getTargetFps() > 0
+                ? Math.max(15, Math.min(30, easyConnServer.getTargetFps()))
+                : preset.targetFps;
+        if (w == activeWidth && h == activeHeight && fps == activeFps && wantJpeg == activeJpegMode) {
             return;
         }
         mainHandler.post(() -> {
@@ -193,9 +197,17 @@ public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControl
         if (useJpeg) {
             mirrorPipeline.setCustomSink(null);
             int fps = jpegClusterClient.getTargetFps() > 0 ? jpegClusterClient.getTargetFps() : preset.targetFps;
+            activeFps = fps;
             surface = startJpegCaptureSurface(activeWidth, activeHeight, fps);
+        } else if (useEasyConn) {
+            mirrorPipeline.setCustomSink(easyConnServer::enqueueH264Frame);
+            int ecFps = Math.max(15, Math.min(30, easyConnServer.getTargetFps() > 0 ? easyConnServer.getTargetFps() : 25));
+            activeFps = ecFps;
+            int ecBitrate = KoveEasyConnServer.recommendedBitrate(activeWidth, activeHeight, ecFps);
+            surface = mirrorPipeline.start(activeWidth, activeHeight, ecFps, ecBitrate, true);
         } else {
-            mirrorPipeline.setCustomSink(useEasyConn ? easyConnServer::enqueueH264Frame : null);
+            mirrorPipeline.setCustomSink(null);
+            activeFps = CarPlayVirtualPipeline.FPS;
             surface = mirrorPipeline.start(activeWidth, activeHeight);
         }
 
@@ -220,7 +232,8 @@ public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControl
         jpegEncoderHandler = new Handler(jpegEncoderThread.getLooper());
         jpegImageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2);
         final long minIntervalMs = Math.max(33L, 1000L / Math.max(1, fps));
-        final ByteArrayOutputStream baos = new ByteArrayOutputStream(65536);
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream(48 * 1024);
+        final int[] adaptiveQuality = new int[]{55};
 
         jpegImageReader.setOnImageAvailableListener(reader -> {
             Image image = null;
@@ -258,8 +271,23 @@ public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControl
                 Bitmap cropped = (bmpW != width)
                         ? Bitmap.createBitmap(rawBmp, 0, 0, width, height)
                         : rawBmp;
+                boolean yunmo = client.isYunmoTransport();
+                int softBudget = yunmo ? 36 * 1024 : 48 * 1024;
+                int hardCeiling = yunmo ? 50 * 1024 : 68 * 1024;
+                int minQ = yunmo ? 38 : 42;
+                int maxQ = 65;
+
                 baos.reset();
-                cropped.compress(Bitmap.CompressFormat.JPEG, 78, baos);
+                cropped.compress(Bitmap.CompressFormat.JPEG, adaptiveQuality[0], baos);
+                if (baos.size() > hardCeiling && adaptiveQuality[0] > minQ) {
+                    adaptiveQuality[0] = minQ;
+                    baos.reset();
+                    cropped.compress(Bitmap.CompressFormat.JPEG, adaptiveQuality[0], baos);
+                } else if (baos.size() > softBudget) {
+                    adaptiveQuality[0] = Math.max(minQ, adaptiveQuality[0] - 5);
+                } else if (baos.size() < 20 * 1024) {
+                    adaptiveQuality[0] = Math.min(maxQ, adaptiveQuality[0] + 2);
+                }
                 if (cropped != rawBmp) {
                     cropped.recycle();
                 }

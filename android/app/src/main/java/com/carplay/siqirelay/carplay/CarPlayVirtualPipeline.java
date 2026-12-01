@@ -33,6 +33,9 @@ public class CarPlayVirtualPipeline {
     private volatile H264Sink customSink;
     private int streamWidth = WIDTH;
     private int streamHeight = HEIGHT;
+    private int streamFps = FPS;
+    private int streamBitrate = BITRATE;
+    private boolean preferVbr = false;
     private MediaCodec encoder;
     private Surface inputSurface;
     private volatile boolean isRunning = false;
@@ -61,21 +64,33 @@ public class CarPlayVirtualPipeline {
     }
 
     public synchronized Surface start() throws Exception {
-        return start(WIDTH, HEIGHT);
+        return start(WIDTH, HEIGHT, FPS, BITRATE, false);
     }
 
     public synchronized Surface start(int width, int height) throws Exception {
+        return start(width, height, FPS, BITRATE, false);
+    }
+
+    public synchronized Surface start(int width, int height, int fps, int bitrate, boolean preferVbr) throws Exception {
         int safeW = Math.max(320, Math.min(1920, (width / 2) * 2));
         int safeH = Math.max(240, Math.min(1200, (height / 2) * 2));
+        int safeFps = Math.max(15, Math.min(30, fps));
+        int safeBitrate = Math.max(800_000, Math.min(4_000_000, bitrate));
         if (isRunning && inputSurface != null && inputSurface.isValid()
-                && this.streamWidth == safeW && this.streamHeight == safeH) {
+                && this.streamWidth == safeW && this.streamHeight == safeH
+                && this.streamFps == safeFps && this.streamBitrate == safeBitrate
+                && this.preferVbr == preferVbr) {
             return inputSurface;
         }
         stop();
 
         this.streamWidth = safeW;
         this.streamHeight = safeH;
-        Log.i(TAG, "Starting Hardware AVC Offscreen Encoder (" + safeW + "x" + safeH + " @ " + FPS + "fps)...");
+        this.streamFps = safeFps;
+        this.streamBitrate = safeBitrate;
+        this.preferVbr = preferVbr;
+        Log.i(TAG, "Starting Hardware AVC Offscreen Encoder (" + safeW + "x" + safeH + " @ " + safeFps
+                + "fps, " + (safeBitrate / 1000) + "kbps, " + (preferVbr ? "VBR" : "CBR") + ")...");
         encoder = configureAvcEncoder();
         inputSurface = encoder.createInputSurface();
         encoder.start();
@@ -83,7 +98,7 @@ public class CarPlayVirtualPipeline {
         cachedSpsPps = null;
 
         startDrainThread();
-        Log.i(TAG, "Hardware AVC Offscreen Encoder ready (" + safeW + "x" + safeH + ").");
+        Log.i(TAG, "Hardware AVC Offscreen Encoder ready (" + safeW + "x" + safeH + " @ " + safeFps + "fps).");
         return inputSurface;
     }
 
@@ -93,7 +108,13 @@ public class CarPlayVirtualPipeline {
             MediaFormat tuned = baseFormat();
             tuned.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
             tuned.setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1);
-            tuned.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
+            tuned.setInteger(MediaFormat.KEY_BITRATE_MODE,
+                    preferVbr
+                            ? MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                            : MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
+            if (preferVbr) {
+                tuned.setInteger(MediaFormat.KEY_OPERATING_RATE, streamFps);
+            }
             codec.configure(tuned, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             return codec;
         } catch (Exception firstErr) {
@@ -109,8 +130,8 @@ public class CarPlayVirtualPipeline {
 
     private MediaFormat baseFormat() {
         MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, streamWidth, streamHeight);
-        format.setInteger(MediaFormat.KEY_BIT_RATE, BITRATE);
-        format.setInteger(MediaFormat.KEY_FRAME_RATE, FPS);
+        format.setInteger(MediaFormat.KEY_BIT_RATE, streamBitrate);
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, streamFps);
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
         return format;

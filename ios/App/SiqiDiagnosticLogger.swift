@@ -557,12 +557,12 @@ final class SiqiDiagnosticLogger {
                 headline: "本机 CarPlay 已出图，但仪表通道尚未连接",
                 stageSummary: strip,
                 likelyCauses: [
-                    "手机后台可能仍开启了「思骑出行 / 凯越官方 App」占用仪表端口（17818/15457/15456）",
-                    "仪表投屏页面未打开，或选择错误车型/仪表协议（450RR 分思骑版与亿联版）"
+                    "手机后台可能仍开启了「思骑出行 / 凯越官方 / 亿连」占用仪表端口（17818/15457/15456/8200/10922/11111）",
+                    "仪表投屏/手机互联页面未进入，或车型仪表预设选错（如 450RR 思骑/亿联、625X Yunmo 等）"
                 ],
                 suggestions: [
-                    "从后台彻底划掉「思骑出行 / 凯越官方 App」，重启仪表投屏后等待 3 秒",
-                    "确认设置里的「车型仪表预设」与实车仪表一致（450RR 需区分思骑/亿联）"
+                    "从后台彻底划掉「思骑出行 / 凯越官方 / 亿连 App」，在仪表上重新进入投屏/手机互联页面并等待 3 秒",
+                    "确认设置里的「车型仪表预设」与实车仪表一致（450RR 区分思骑/亿联，625X 选 Yunmo）"
                 ]
             )
         }
@@ -671,7 +671,7 @@ final class SiqiDiagnosticLogger {
             if ssid.contains(" ") || ssid.contains("\u{3000}") {
                 causes.append("【SSID 含空格】当前填写热点名「\(ssid)」含空格，0x4301 会下发错误名称")
             } else {
-                causes.append("0x4301 已发（SSID=「\(ssid)」），但系统未连入 RTSP。常见原因：热点名/密码(12345678)/信道不匹配，或 iOS 设置 → CarPlay 存在旧配对缓存")
+                causes.append("0x4301 已发（SSID=「\(ssid)」），但系统未连入 RTSP。常见原因：热点名/密码(KY_xxxx 常非默认 12345678，请核对仪表屏幕密码)/信道(2.4G 仪表可试 ch=1/6/11)不匹配，或 iOS 设置 → CarPlay 存在旧配对缓存")
             }
             if hotspotText.contains("不一致") {
                 causes.append(hotspotText)
@@ -686,10 +686,10 @@ final class SiqiDiagnosticLogger {
                 stageSummary: strip,
                 likelyCauses: causes,
                 suggestions: [
-                    "1）前往 iPhone 设置 → 隐私与安全性 → 本地网络 → 确认「摩投」开关已开启（若列表里没有，尝试重启手机）",
-                    "2）对比测试：暂时打开「飞行模式」→ 只开 Wi-Fi 连仪表 → 点启动！若此法能连上，即可确认是 iOS 16 5G/Wi-Fi 双卡路由冲突所致",
-                    "3）前往 设置 → 通用 → CarPlay 车载，删除旧车机记录；在仪表 Wi-Fi 设置中对热点点「忽略此网络」重输密码（先改自动配置或清空错误代理后重连）",
-                    "4）点下方「本机环境自检」并导出日志给开发者核对 0x4300 / Bonjour / 网卡状态"
+                    "1）核对热点密码与频段：KY_xxxx 等亿联仪表密码通常不是 12345678（请以仪表屏幕显示为准），2.4GHz 热点可在 Wi-Fi 预设中切换信道 1/6/11（新版 0x4301 重试也会自动跨频段探测）",
+                    "2）前往 iPhone 设置 → 隐私与安全性 → 本地网络 → 确认「摩投」开关已开启（若列表里没有，尝试重启手机）",
+                    "3）对比测试：暂时打开「飞行模式」→ 只开 Wi-Fi 连仪表 → 点启动！若此法能连上，即可确认是 5G/Wi-Fi 双卡路由冲突所致",
+                    "4）前往 设置 → 通用 → CarPlay 车载，删除旧车机记录；在仪表 Wi-Fi 设置中对热点点「忽略此网络」重输密码后再试"
                 ]
             )
         }
@@ -701,6 +701,22 @@ final class SiqiDiagnosticLogger {
                 stageSummary: strip,
                 likelyCauses: ["最后执行步骤：\(rtspText.isEmpty ? errText : rtspText)"],
                 suggestions: ["请前往 设置 → 通用 → CarPlay 车载 删除「摩投」配对记录后重试，并导出日志。"]
+            )
+        }
+
+        if st(.rtspVerified) == .ok && st(.rtspRecord) != .ok {
+            return DiagnosisReport(
+                severity: .error,
+                headline: "Pair-Verify 已通过，但 iOS 随即关闭了控制连接（未进入 RECORD）",
+                stageSummary: strip,
+                likelyCauses: [
+                    "iOS CarPlay 配对缓存状态异常或先前并发会话残留，导致系统在 Pair-Verify 认出设备后主动挂断 (\(rtspText.isEmpty ? "EOF" : rtspText))",
+                    "部分情况下是旧车机配对记录（CRPairedVehicleManager）失效"
+                ],
+                suggestions: [
+                    "前往 iPhone 设置 → 通用 → CarPlay 车载 → 摩投 → 点击「忽略此车」",
+                    "重新打开摩投再试；若仍异常，点击下方「本机环境自检」并导出日志"
+                ]
             )
         }
 

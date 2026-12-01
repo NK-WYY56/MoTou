@@ -43,6 +43,7 @@ final class NativeReceiver {
     var onLog: ((String) -> Void)?
     var onListening: ((UInt16) -> Void)?
     var onControlConnected: (() -> Void)?
+    var onControlEndedBeforeRecord: ((Bool) -> Void)?
     var onVideo: ((Data, VideoCodec) -> Void)?
     var onFailure: (() -> Void)?
 
@@ -144,6 +145,26 @@ final class NativeReceiver {
         let generation = self.generation
         do {
             let candidate = try NWListener(using: .tcp, on: port.flatMap(NWEndpoint.Port.init(rawValue:)) ?? .any)
+            var readyNotified = false
+            var boundPort: UInt16?
+            var bonjourAdded = false
+            let notifyReadyOnce: () -> Void = { [weak self, weak candidate] in
+                guard let self, let candidate, self.generation == generation, self.listener === candidate,
+                      !readyNotified, let actualPort = boundPort else { return }
+                readyNotified = true
+                let advertiseDiscovery = self.airPlayIdentity != nil
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if advertiseDiscovery {
+                        let service = NetService(domain: "local.", type: ReceiverConfiguration.discoveryType,
+                            name: configuration.name, port: Int32(actualPort))
+                        service.setTXTRecord(NetService.data(fromTXTRecord: [
+                            "app": Data("MoTou".utf8), "deviceid": Data(configuration.deviceID.utf8)]))
+                        self.discoveryService?.stop(); self.discoveryService = service; service.publish()
+                    }
+                    onReady?(actualPort)
+                }
+            }
             if let airPlayIdentity {
                 let features = CarPlayInfo.features(audio: configuration.audioEnabled)
                 let txt: [String: String] = ["deviceid": configuration.deviceID,
@@ -152,12 +173,16 @@ final class NativeReceiver {
                     "pi": airPlayIdentity.identifier, "pk": airPlayIdentity.signingKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()]
                 candidate.service = NWListener.Service(name: configuration.name, type: "_airplay._tcp", txtRecord: NWTXTRecord(txt))
                 log("注册 Bonjour _airplay._tcp: name=\(configuration.name) deviceid=\(configuration.deviceID) features=\(txt["features"] ?? "") flags=0x4")
-                candidate.serviceRegistrationUpdateHandler = { [weak self] change in
+                candidate.serviceRegistrationUpdateHandler = { [weak self, weak candidate] change in
                     let desc = "\(change)"
                     let isAdded = desc.contains("add(")
                     let isRemoved = desc.contains("remove(")
                     SiqiDiagnosticLogger.shared.setBonjourState(desc, ready: isAdded ? true : nil, failed: isRemoved)
                     self?.log("Bonjour 注册状态：\(desc)")
+                    if isAdded, let self, let candidate, self.generation == generation, self.listener === candidate {
+                        bonjourAdded = true
+                        notifyReadyOnce()
+                    }
                 }
             }
             listener = candidate
@@ -174,17 +199,13 @@ final class NativeReceiver {
                     guard let actualPort = candidate.port?.rawValue else { self.fail("监听器未获得端口"); return }
                     SiqiDiagnosticLogger.shared.setListenerPort(actualPort)
                     self.log("原生 RTSP 监听器已在端口 \(actualPort) 就绪")
-                    let advertiseDiscovery = self.airPlayIdentity != nil
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self else { return }
-                        if advertiseDiscovery {
-                            let service = NetService(domain: "local.", type: ReceiverConfiguration.discoveryType,
-                                name: configuration.name, port: Int32(actualPort))
-                            service.setTXTRecord(NetService.data(fromTXTRecord: [
-                                "app": Data("MoTou".utf8), "deviceid": Data(configuration.deviceID.utf8)]))
-                            self.discoveryService?.stop(); self.discoveryService = service; service.publish()
+                    boundPort = actualPort
+                    if self.airPlayIdentity == nil || bonjourAdded {
+                        notifyReadyOnce()
+                    } else {
+                        self.queue.asyncAfter(deadline: .now() + 0.7) {
+                            notifyReadyOnce()
                         }
-                        onReady?(actualPort)
                     }
                 case .failed(let error):
                     if port != nil, case .posix(.EADDRINUSE) = error {
@@ -392,6 +413,11 @@ final class NativeReceiver {
                 if complete || error != nil {
                     if let error { self.log("RTSP 接收结束 error=\(error.localizedDescription)") }
                     else if complete { self.log("RTSP 对端已关闭连接 (EOF)") }
+                    if state.media == nil {
+                        let verified = (state.cipher != nil)
+                        SiqiDiagnosticLogger.shared.setRTSPStep(verified ? "Pair-Verify 后对端关闭 (EOF)" : "验证前对端关闭 (EOF)", failed: true)
+                        DispatchQueue.main.async { [weak self] in self?.onControlEndedBeforeRecord?(verified) }
+                    }
                     connection.cancel(); self.connections.removeValue(forKey: id)
                 }
                 else { self.receive(connection, id: id, state: state, configuration: configuration, identity: identity) }
@@ -417,6 +443,7 @@ final class NativeReceiver {
         }
         switch (request.method, targetPath) {
         case ("OPTIONS", _): return RTSPResponse()
+        case ("SET_PARAMETER", _): return RTSPResponse()
         case ("SETUP", _):
             guard state.cipher != nil, state.authenticated, let secret = state.verify?.mediaSecret else {
                 throw ProtocolError.malformed("在配件会话通过验证前收到 SETUP")

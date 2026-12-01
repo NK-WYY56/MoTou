@@ -65,12 +65,14 @@ public class MainActivity extends Activity {
     private static final int REQ_MEDIA_PROJECTION = 1002;
     private static final String PREF_ONBOARDING = "motou_onboarding_prefs";
     private static final String KEY_FIRST_LAUNCH_GUIDE_SHOWN = "first_launch_guide_shown_v1";
+    private static final String KEY_SUPPRESS_PROJECTION_PROMPT = "suppress_projection_entry_prompt_v1";
 
     private TextView tvHeaderStatus;
     private TextView tvClusterConn;
     private TextView tvClusterDesc;
     private TextView tvVideoStreamStatus;
     private TextView tvStreamStats;
+    private TextView tvClusterEntryGuide;
 
     private TextView tvIphoneSession;
     private TextView tvAutoConnectStatus;
@@ -114,6 +116,9 @@ public class MainActivity extends Activity {
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private volatile boolean userInteracted = false;
+    private volatile boolean isActivityResumed = false;
+    private boolean shownProjectionPromptThisSession = false;
+    private AlertDialog projectionGuideDialog;
     private volatile long activityOpenedElapsedMs = 0L;
     private Runnable pendingAutoMinimize;
 
@@ -168,7 +173,10 @@ public class MainActivity extends Activity {
 
         @Override
         public void onMainVideoStreamChanged(boolean active) {
-            runOnUiThread(() -> updateIphoneUi());
+            runOnUiThread(() -> {
+                updateIphoneUi();
+                updateClusterUi();
+            });
         }
     };
 
@@ -254,6 +262,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        isActivityResumed = true;
         SiQiRelayBridge.addVirtualRelayListener(virtualRelayListener);
         AutoConnectManager.getInstance(this).setUiListener(autoConnectUiListener);
         if (inputManager != null) {
@@ -269,6 +278,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        isActivityResumed = false;
         SiQiRelayBridge.removeVirtualRelayListener(virtualRelayListener);
         if (inputManager != null) {
             inputManager.unregisterInputDeviceListener(inputDeviceListener);
@@ -284,6 +294,7 @@ public class MainActivity extends Activity {
         tvClusterDesc = findViewById(R.id.tv_cluster_desc);
         tvVideoStreamStatus = findViewById(R.id.tv_video_stream_status);
         tvStreamStats = findViewById(R.id.tv_stream_stats);
+        tvClusterEntryGuide = findViewById(R.id.tv_cluster_entry_guide);
 
         tvIphoneSession = findViewById(R.id.tv_iphone_session);
         tvAutoConnectStatus = findViewById(R.id.tv_auto_connect_status);
@@ -346,6 +357,25 @@ public class MainActivity extends Activity {
         DiPlayStyle.styleSecondaryButton(btnEnableGlobalKeys, palette);
 
         DiPlayStyle.styleChip(tvHeaderStatus, palette, palette.success);
+        styleClusterEntryGuideBanner();
+    }
+
+    private void styleClusterEntryGuideBanner() {
+        if (tvClusterEntryGuide == null) return;
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setColor(android.graphics.Color.argb(
+                palette.night ? 46 : 30,
+                android.graphics.Color.red(palette.accent),
+                android.graphics.Color.green(palette.accent),
+                android.graphics.Color.blue(palette.accent)));
+        bg.setCornerRadius(DiPlayStyle.dp(this, 12));
+        bg.setStroke(DiPlayStyle.dp(this, 1), android.graphics.Color.argb(
+                palette.night ? 120 : 100,
+                android.graphics.Color.red(palette.accent),
+                android.graphics.Color.green(palette.accent),
+                android.graphics.Color.blue(palette.accent)));
+        tvClusterEntryGuide.setBackground(bg);
+        tvClusterEntryGuide.setTextColor(palette.accent);
     }
 
     private void setColor(int id, int color) {
@@ -542,6 +572,7 @@ public class MainActivity extends Activity {
                 DiPlayStyle.styleChip(tvVideoStreamStatus, palette, palette.accent);
                 tvClusterDesc.setText(statusText);
             }
+            refreshClusterEntryGuideBanner(preset, connected);
             return;
         }
         if (preset.transport != DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE) {
@@ -562,6 +593,7 @@ public class MainActivity extends Activity {
                 DiPlayStyle.styleChip(tvVideoStreamStatus, palette, palette.accent);
                 tvClusterDesc.setText(statusText + " · 若仪表已连 Wi-Fi 请确认设置中直连 IP 为 " + DiPlayConfigOptimizer.getKoveTargetIp(this));
             }
+            refreshClusterEntryGuideBanner(preset, connected);
             return;
         }
 
@@ -593,6 +625,64 @@ public class MainActivity extends Activity {
                     ? "手机 Wi-Fi 已就绪（" + preset.title + "），请在车机仪表打开投屏互联"
                     : "请先开启车辆电源并将手机连入车机 Wi-Fi");
         }
+        refreshClusterEntryGuideBanner(preset, ctrlConnected || videoActive);
+    }
+
+    private boolean isAnyProjectionSourceConnected() {
+        if (SiQiRelayBridge.isMainVideoActive() || SiQiRelayBridge.isSessionActive()) return true;
+        if (bridgeService != null) {
+            CarLifeLocalReceiver cl = bridgeService.getCarLifeReceiver();
+            if (cl != null && (cl.getState() == CarLifeLocalReceiver.State.STREAMING || cl.hasReceivedVideo())) {
+                return true;
+            }
+            PhoneScreenMirrorStreamer pms = bridgeService.getPhoneMirrorStreamer();
+            if (pms != null && pms.isMirroring()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void refreshClusterEntryGuideBanner(DiPlayConfigOptimizer.BikePresetSpec preset, boolean clusterConnected) {
+        boolean anyConnected = clusterConnected || isAnyProjectionSourceConnected();
+        if (tvClusterEntryGuide != null) {
+            if (anyConnected) {
+                tvClusterEntryGuide.setText("💡 " + preset.projectionEntryGuide);
+                tvClusterEntryGuide.setVisibility(View.VISIBLE);
+            } else {
+                tvClusterEntryGuide.setVisibility(View.GONE);
+            }
+        }
+        if (!anyConnected) {
+            shownProjectionPromptThisSession = false;
+            return;
+        }
+        maybeShowProjectionEntryPrompt(preset);
+    }
+
+    private void maybeShowProjectionEntryPrompt(DiPlayConfigOptimizer.BikePresetSpec preset) {
+        if (shownProjectionPromptThisSession || isFinishing() || isDestroyed() || !isActivityResumed) {
+            return;
+        }
+        shownProjectionPromptThisSession = true;
+        SharedPreferences prefs = getSharedPreferences(PREF_ONBOARDING, MODE_PRIVATE);
+        if (prefs.getBoolean(KEY_SUPPRESS_PROJECTION_PROMPT, false)) {
+            return;
+        }
+        if (!userInteracted && pendingAutoMinimize != null) {
+            Toast.makeText(this, "💡 " + preset.projectionEntryGuide, Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (projectionGuideDialog != null && projectionGuideDialog.isShowing()) {
+            return;
+        }
+        projectionGuideDialog = new AlertDialog.Builder(this)
+                .setTitle("已连接 · 请手动进入仪表投屏模式")
+                .setMessage(preset.projectionEntryGuide)
+                .setPositiveButton("我知道了", null)
+                .setNegativeButton("不再弹窗（仅首页提示）", (d, w) ->
+                        prefs.edit().putBoolean(KEY_SUPPRESS_PROJECTION_PROMPT, true).apply())
+                .show();
     }
 
     private boolean isCarLifeMode() {
@@ -1045,7 +1135,10 @@ public class MainActivity extends Activity {
 
                 @Override
                 public void onVideoFrame(long frameCount, int width, int height) {
-                    runOnUiThread(() -> updateIphoneUi());
+                    runOnUiThread(() -> {
+                        updateIphoneUi();
+                        if (frameCount == 1) updateClusterUi();
+                    });
                 }
             };
             cl.addListener(carLifeListener);
@@ -1056,7 +1149,10 @@ public class MainActivity extends Activity {
             if (mirrorListener != null) {
                 pms.removeListener(mirrorListener);
             }
-            mirrorListener = (mirroring, statusText) -> runOnUiThread(() -> updateIphoneUi());
+            mirrorListener = (mirroring, statusText) -> runOnUiThread(() -> {
+                updateIphoneUi();
+                updateClusterUi();
+            });
             pms.addListener(mirrorListener);
         }
 
@@ -1178,6 +1274,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (projectionGuideDialog != null && projectionGuideDialog.isShowing()) {
+            projectionGuideDialog.dismiss();
+            projectionGuideDialog = null;
+        }
         cancelAutoMinimize();
         releaseInlinePreviewSurface();
         AutoConnectManager.getInstance(this).setUiListener(null);

@@ -29,6 +29,7 @@ import com.carplay.siqirelay.carplay.DiPlayConfigOptimizer;
 import com.carplay.siqirelay.carplay.PhoneScreenMirrorStreamer;
 import com.carplay.siqirelay.carplay.ScreenStreamer;
 import com.carplay.siqirelay.carplay.VirtualDisplayStreamer;
+import com.carplay.siqirelay.diag.MoTouDiagnosticLogger;
 import com.carplay.siqirelay.input.HandlebarKeyBridge;
 import com.carplay.siqirelay.kove.KoveBleScanner;
 import com.carplay.siqirelay.kove.KoveClusterServer;
@@ -224,6 +225,8 @@ public class BridgeService extends Service {
 
     public synchronized void refreshActiveTransport() {
         DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(this);
+        MoTouDiagnosticLogger.log("CONFIG", "刷新传输协议: " + preset.title
+                + " (transport=" + preset.transport + ", stream=" + preset.streamWidth + "x" + preset.streamHeight + ")");
         if (clusterServer != null) {
             clusterServer.setVideoOutputSize(preset.streamWidth, preset.streamHeight);
         }
@@ -270,6 +273,7 @@ public class BridgeService extends Service {
     public void onCreate() {
         super.onCreate();
         instance = this;
+        MoTouDiagnosticLogger.getInstance(this).record("SERVICE", "BridgeService 启动");
         createNotificationChannel();
         startForegroundSafely();
 
@@ -308,6 +312,7 @@ public class BridgeService extends Service {
         clusterServer.addListener(new KoveClusterServer.ClusterStateListener() {
             @Override
             public void onClusterConnected(String clientIp) {
+                MoTouDiagnosticLogger.log("CLUSTER", "思骑仪表 17818 控制通道已连接 (" + clientIp + ")");
                 if (bleScanner != null) bleScanner.pauseScan();
                 int srcMode = DiPlayConfigOptimizer.getProjectionSourceMode(BridgeService.this);
                 if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
@@ -321,6 +326,7 @@ public class BridgeService extends Service {
 
             @Override
             public void onClusterDisconnected() {
+                MoTouDiagnosticLogger.log("CLUSTER", "思骑仪表 17818 控制通道已断开");
                 if (bleScanner != null && clusterServer != null && !clusterServer.isAnyClusterActive()) {
                     bleScanner.resumeScan();
                 }
@@ -329,6 +335,7 @@ public class BridgeService extends Service {
 
             @Override
             public void onVideoStreamActive() {
+                MoTouDiagnosticLogger.log("CLUSTER", "思骑仪表 15456 视频通道已激活");
                 if (bleScanner != null) bleScanner.pauseScan();
                 int srcMode = DiPlayConfigOptimizer.getProjectionSourceMode(BridgeService.this);
                 if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
@@ -422,6 +429,7 @@ public class BridgeService extends Service {
             easyConnServer.addListener(new KoveEasyConnServer.Listener() {
                 @Override
                 public void onEasyConnConnected(int width, int height, int fps, String label) {
+                    MoTouDiagnosticLogger.log("EASYCONN", "亿联仪表已连接: " + label + " " + width + "x" + height + "@" + fps + "fps");
                     if (bleScanner != null) bleScanner.pauseScan();
                     int srcMode = DiPlayConfigOptimizer.getProjectionSourceMode(BridgeService.this);
                     if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
@@ -435,6 +443,7 @@ public class BridgeService extends Service {
 
                 @Override
                 public void onEasyConnDisconnected(String reason) {
+                    MoTouDiagnosticLogger.log("EASYCONN", "亿联仪表已断开: " + reason);
                     if (clusterServer == null || !clusterServer.isAnyClusterActive()) {
                         autoConnect.onClusterDisconnected();
                     }
@@ -444,7 +453,9 @@ public class BridgeService extends Service {
                 public void onEasyConnNeedKeyframe() {}
 
                 @Override
-                public void onEasyConnStatus(String status) {}
+                public void onEasyConnStatus(String status) {
+                    MoTouDiagnosticLogger.log("EASYCONN", status);
+                }
             });
             virtualDisplayStreamer = new VirtualDisplayStreamer(this, clusterServer);
             virtualDisplayStreamer.setCarLifeReceiver(carLifeReceiver);

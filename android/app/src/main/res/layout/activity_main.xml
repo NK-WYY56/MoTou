@@ -132,6 +132,18 @@
                 android:visibility="gone"
                 android:textColor="@color/diplay_text_secondary"
                 android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/tv_cluster_entry_guide"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:paddingHorizontal="12dp"
+                android:paddingVertical="9dp"
+                android:visibility="gone"
+                android:textSize="12.5sp"
+                android:textStyle="bold"
+                android:lineSpacingMultiplier="1.25" />
         </LinearLayout>
 
         <!-- STEP 2: IPHONE CARPLAY -->

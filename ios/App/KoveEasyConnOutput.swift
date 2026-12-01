@@ -226,8 +226,15 @@ final class KoveEasyConnOutput {
         let onLog: (String) -> Void
         let requestKeyframe: () -> Void
 
+        private struct QueuedH264Frame {
+            let data: Data
+            let isKeyframe: Bool
+        }
+
         private let lock = NSLock()
         private let frameCond = NSCondition()
+        private let encodeCond = NSCondition()
+        private let maxOutputQueueFrames = 12
         private var cancelled = false
         private var connected = false
         private var negotiatedWidth: Int
@@ -235,16 +242,24 @@ final class KoveEasyConnOutput {
         private var negotiatedFPS = 30
         private var listeningFDs: [Int32] = []
         private var clientFDs: [Int32] = []
+        private var fdWriteLocks: [Int32: NSLock] = [:]
+        private var primaryControlFD: Int32 = -1
+        private var reverseControlFD: Int32 = -1
+        private var hasNegotiatedCapture = false
+        private var videoSocketFD: Int32 = -1
+        private var videoLostSinceUptime: TimeInterval?
         private var mediaStarted = false
         private var videoConnected = false
-        private var queuedH264: Data?
-        private var latestIDR: Data?
+        private var outputQueue: [QueuedH264Frame] = []
         private var waitingForOutputIDR = true
         private var framesSent: Int64 = 0
         private var bytesSent: Int64 = 0
+        private var droppedByEncoder: Int64 = 0
+        private var congestionResets: Int64 = 0
         private var currentSummary = "正在准备 450RR（亿联仪表）服务"
+        private var activePeerIP: String?
 
-        // Codec pipeline
+        // Codec pipeline (all decoder/encoder instances touched exclusively on `queue`)
         private var queuedInput = 0
         private var skippingInput = false
         private var parameters = VideoParameterSets(codec: .h264)
@@ -252,13 +267,20 @@ final class KoveEasyConnOutput {
         private var decoder: TailingH264Decoder?
         private var decoded: CVPixelBuffer?
         private var decodeError: Error?
+        private var latestDecoded: CVPixelBuffer?
+        private var latestOrientation: CGImagePropertyOrientation = .up
+        private var hasFreshDecoded = false
         private var encoder: H264Encoder?
+        private var encoderDims: (w: Int, h: Int, fps: Int) = (0, 0, 0)
+        private var encoderNeedsReset = false
         private var encoded: Result<H264EncodedFrame, Error>?
         private var pixelBufferPool: CVPixelBufferPool?
+        private var pixelBufferPoolDims: (w: Int, h: Int) = (0, 0)
         private lazy var ciContext = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
         private var pendingOrientation: CGImagePropertyOrientation = .up
         private var forceNextEncodeKeyframe = true
         private var lastEncodeFailureUptime = -Double.infinity
+        private var lastCongestionLogUptime = -Double.infinity
 
         init(
             queue: DispatchQueue,
@@ -293,17 +315,26 @@ final class KoveEasyConnOutput {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 self?.sessionLoop()
             }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.encodeLoop()
+            }
         }
 
         func forceKeyframe() {
             frameCond.lock()
             waitingForOutputIDR = true
-            queuedH264 = nil
+            outputQueue.removeAll(keepingCapacity: true)
             frameCond.unlock()
             lock.lock()
             forceNextEncodeKeyframe = true
+            let hasCached = latestDecoded != nil
             lock.unlock()
-            requestKeyframe()
+            encodeCond.lock()
+            encodeCond.broadcast()
+            encodeCond.unlock()
+            if !hasCached {
+                requestKeyframe()
+            }
         }
 
         func cancel() {
@@ -312,8 +343,12 @@ final class KoveEasyConnOutput {
             connected = false
             lock.unlock()
             frameCond.lock()
+            outputQueue.removeAll()
             frameCond.broadcast()
             frameCond.unlock()
+            encodeCond.lock()
+            encodeCond.broadcast()
+            encodeCond.unlock()
             closeAllSockets()
         }
 
@@ -324,11 +359,13 @@ final class KoveEasyConnOutput {
             encoder?.invalidate()
             encoder = nil
             pixelBufferPool = nil
+            latestDecoded = nil
+            hasFreshDecoded = false
         }
 
         func append(_ data: Data, keyframe: Bool, orientation: CGImagePropertyOrientation) {
             lock.lock()
-            let canAccept = !cancelled && connected
+            let canAccept = !cancelled && connected && mediaStarted && videoConnected
             if !canAccept {
                 lock.unlock()
                 return
@@ -358,11 +395,11 @@ final class KoveEasyConnOutput {
                 }
                 guard self.active else { return }
                 self.lock.lock(); let orient = self.pendingOrientation; self.lock.unlock()
-                self.transcodeFrame(data, keyframe: keyframe, orientation: orient)
+                self.decodeInputFrame(data, keyframe: keyframe, orientation: orient)
             }
         }
 
-        private func transcodeFrame(_ accessUnit: Data, keyframe: Bool, orientation: CGImagePropertyOrientation) {
+        private func decodeInputFrame(_ accessUnit: Data, keyframe: Bool, orientation: CGImagePropertyOrientation) {
             do {
                 var picture: [Data] = []
                 for unit in try AnnexB.units(in: accessUnit) {
@@ -401,57 +438,222 @@ final class KoveEasyConnOutput {
                 let err = decodeError
                 decoded = nil
                 decodeError = nil
-                let targetW = negotiatedWidth
-                let targetH = negotiatedHeight
-                let targetFps = negotiatedFPS
-                let wantKF = forceNextEncodeKeyframe
                 lock.unlock()
                 if let err { throw err }
-                guard let pb else { return }
+                if let pb {
+                    lock.lock()
+                    latestDecoded = pb
+                    latestOrientation = orientation
+                    hasFreshDecoded = true
+                    lock.unlock()
+                    encodeCond.lock()
+                    encodeCond.signal()
+                    encodeCond.unlock()
+                }
+            } catch {
+                decoder?.invalidate()
+                decoder = nil
+                waitingForInputIDR = true
+                lock.lock()
+                decoded = nil
+                decodeError = nil
+                lock.unlock()
+                requestKeyframe()
+            }
+        }
+
+        private func encodeLoop() {
+            var nextTick = ProcessInfo.processInfo.systemUptime
+            while active {
+                lock.lock()
+                let canSend = connected && mediaStarted && videoConnected
+                let targetFps = max(15, min(30, negotiatedFPS))
+                let hasWork = latestDecoded != nil && (hasFreshDecoded || forceNextEncodeKeyframe)
+                lock.unlock()
+
+                if !canSend {
+                    encodeCond.lock()
+                    if active { _ = encodeCond.wait(until: Date().addingTimeInterval(0.05)) }
+                    encodeCond.unlock()
+                    nextTick = ProcessInfo.processInfo.systemUptime
+                    continue
+                }
 
                 let now = ProcessInfo.processInfo.systemUptime
+                if !hasWork {
+                    encodeCond.lock()
+                    if active { _ = encodeCond.wait(until: Date().addingTimeInterval(0.02)) }
+                    encodeCond.unlock()
+                    continue
+                }
+                let remaining = nextTick - now
+                if remaining > 0.002 {
+                    Thread.sleep(forTimeInterval: min(remaining, 0.02))
+                    continue
+                }
+
+                let frame = queue.sync { () -> H264EncodedFrame? in
+                    self.encodeLatestOnQueue()
+                }
+                if let frame {
+                    enqueueEncoded(frame.data, isKeyframe: frame.isKeyframe)
+                    let step = 1.0 / Double(targetFps)
+                    let after = ProcessInfo.processInfo.systemUptime
+                    nextTick = max(after, nextTick + step)
+                    if nextTick - after > step * 2.0 {
+                        nextTick = after + step
+                    }
+                } else {
+                    Thread.sleep(forTimeInterval: 0.008)
+                }
+            }
+        }
+
+        private static func recommendedBitrate(width: Int, height: Int, fps: Int) -> Int {
+            let pixels = max(1, width * height)
+            let base: Int
+            if pixels <= 420_000 {
+                // 800x480 / 800x386 (450RR Gen-1 EasyConn): keep stream crisp yet light for 2.4GHz Wi-Fi
+                base = 1_400_000
+            } else if pixels <= 650_000 {
+                base = 1_800_000
+            } else {
+                base = 2_200_000
+            }
+            let clampedFps = max(15, min(30, fps))
+            return max(1_000_000, min(2_500_000, base * clampedFps / 25))
+        }
+
+        private func encodeLatestOnQueue() -> H264EncodedFrame? {
+            lock.lock()
+            guard !cancelled, connected, mediaStarted, videoConnected,
+                  let pb = latestDecoded else {
+                lock.unlock()
+                return nil
+            }
+            let orient = latestOrientation
+            let wantKF = forceNextEncodeKeyframe
+            let fresh = hasFreshDecoded
+            let targetW = max(240, (negotiatedWidth / 2) * 2)
+            let targetH = max(240, (negotiatedHeight / 2) * 2)
+            let targetFps = max(15, min(30, negotiatedFPS))
+            let needReset = encoderNeedsReset
+            if fresh { hasFreshDecoded = false }
+            lock.unlock()
+
+            guard fresh || wantKF else { return nil }
+
+            do {
+                let now = ProcessInfo.processInfo.systemUptime
+                if needReset || encoderDims != (targetW, targetH, targetFps) {
+                    encoder?.invalidate()
+                    encoder = nil
+                    pixelBufferPool = nil
+                    pixelBufferPoolDims = (0, 0)
+                    lock.lock(); encoderNeedsReset = false; lock.unlock()
+                }
                 if encoder == nil {
-                    guard now - lastEncodeFailureUptime >= 0.5 else { return }
-                    let bitrate = max(2_000_000, 2_500_000 * max(1, targetFps) / 25)
+                    guard now - lastEncodeFailureUptime >= 0.5 else { return nil }
+                    let bitrate = Self.recommendedBitrate(width: targetW, height: targetH, fps: targetFps)
                     encoder = try H264Encoder(width: targetW, height: targetH, fps: targetFps, bitrate: bitrate) { [weak self] res in
                         guard let self else { return }
                         self.lock.lock(); self.encoded = res; self.lock.unlock()
                     }
+                    encoderDims = (targetW, targetH, targetFps)
+                    onLog("450RR 亿联编码器就绪：\(targetW)×\(targetH) @ \(targetFps) FPS · 码率 \(bitrate / 1000) kbps")
                 }
-                guard let encoder else { return }
-                let composited = try compositeBuffer(pb, targetWidth: targetW, targetHeight: targetH, orientation: orientation)
-                try encoder.encode(composited, presentationTime: CMTime(seconds: now, preferredTimescale: 1_000_000), forceKeyframe: wantKF || keyframe)
+                guard let encoder else { return nil }
+                let composited = try compositeBuffer(pb, targetWidth: targetW, targetHeight: targetH, orientation: orient)
+                lock.lock(); encoded = nil; lock.unlock()
+                try encoder.encode(
+                    composited,
+                    presentationTime: CMTime(seconds: now, preferredTimescale: 1_000_000),
+                    forceKeyframe: wantKF
+                )
                 encoder.complete()
                 lock.lock()
                 let res = encoded
                 encoded = nil
                 lock.unlock()
-                guard let res else { return }
+                guard let res else { return nil }
                 let encodedFrame = try res.get()
                 if encodedFrame.isKeyframe {
                     lock.lock(); forceNextEncodeKeyframe = false; lock.unlock()
                 }
-                enqueueEncoded(encodedFrame.data, isKeyframe: encodedFrame.isKeyframe)
+                return encodedFrame
+            } catch H264EncoderError.frameDropped {
+                // VideoToolbox 实时码率控制下偶尔丢弃单帧属正常行为，绝不能销毁重建编解码器！
+                lock.lock()
+                droppedByEncoder += 1
+                lock.unlock()
+                return nil
             } catch {
                 lastEncodeFailureUptime = ProcessInfo.processInfo.systemUptime
                 encoder?.invalidate()
                 encoder = nil
                 pixelBufferPool = nil
-                if keyframe { requestKeyframe() }
+                pixelBufferPoolDims = (0, 0)
+                lock.lock()
+                encoded = nil
+                forceNextEncodeKeyframe = true
+                lock.unlock()
+                onLog("450RR 亿联编码恢复：\(error.localizedDescription)")
+                return nil
             }
         }
 
         private func enqueueEncoded(_ annexB: Data, isKeyframe: Bool) {
+            var shouldLogCongestion = false
+            var totalResets: Int64 = 0
             frameCond.lock()
-            if waitingForOutputIDR && !isKeyframe {
+            if waitingForOutputIDR {
+                guard isKeyframe else {
+                    frameCond.unlock()
+                    return
+                }
+                outputQueue.removeAll(keepingCapacity: true)
+                outputQueue.append(QueuedH264Frame(data: annexB, isKeyframe: true))
+                waitingForOutputIDR = false
+                frameCond.broadcast()
                 frameCond.unlock()
                 return
             }
+
             if isKeyframe {
-                waitingForOutputIDR = false
-                latestIDR = annexB
+                // 新关键帧到达时如已有积压，整组替换回 ~0ms 延迟，绝不破坏 P 帧参考链
+                if outputQueue.count >= 2 {
+                    outputQueue.removeAll(keepingCapacity: true)
+                }
+                outputQueue.append(QueuedH264Frame(data: annexB, isKeyframe: true))
+                frameCond.broadcast()
+                frameCond.unlock()
+                return
             }
-            queuedH264 = annexB
+
+            if outputQueue.count >= maxOutputQueueFrames {
+                // 仪表端读取严重拥塞：清空积压并等待下个干净 IDR，避免中间丢弃单个 P 帧导致花屏/卡死
+                outputQueue.removeAll(keepingCapacity: true)
+                waitingForOutputIDR = true
+                frameCond.unlock()
+
+                lock.lock()
+                forceNextEncodeKeyframe = true
+                congestionResets += 1
+                totalResets = congestionResets
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastCongestionLogUptime >= 3.0 {
+                    lastCongestionLogUptime = now
+                    shouldLogCongestion = true
+                }
+                lock.unlock()
+                encodeCond.lock(); encodeCond.signal(); encodeCond.unlock()
+                if shouldLogCongestion {
+                    onLog("450RR 亿联视频发送队列拥塞(第 \(totalResets) 次)，已清空积压并即时同步新 IDR")
+                }
+                return
+            }
+
+            outputQueue.append(QueuedH264Frame(data: annexB, isKeyframe: false))
             frameCond.broadcast()
             frameCond.unlock()
         }
@@ -462,7 +664,13 @@ final class KoveEasyConnOutput {
             targetHeight: Int,
             orientation: CGImagePropertyOrientation
         ) throws -> CVPixelBuffer {
-            if pixelBufferPool == nil {
+            let srcW = CVPixelBufferGetWidth(image)
+            let srcH = CVPixelBufferGetHeight(image)
+            if orientation == .up && !aspectFit && srcW == targetWidth && srcH == targetHeight {
+                return image
+            }
+
+            if pixelBufferPool == nil || pixelBufferPoolDims != (targetWidth, targetHeight) {
                 let attrs: [CFString: Any] = [
                     kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
                     kCVPixelBufferWidthKey: targetWidth,
@@ -472,6 +680,7 @@ final class KoveEasyConnOutput {
                 var pool: CVPixelBufferPool?
                 CVPixelBufferPoolCreate(kCFAllocatorDefault, [kCVPixelBufferPoolMinimumBufferCountKey: 3] as CFDictionary, attrs as CFDictionary, &pool)
                 pixelBufferPool = pool
+                pixelBufferPoolDims = (targetWidth, targetHeight)
             }
             guard let pool = pixelBufferPool else {
                 throw KoveProtocolError.protocolFailure("EasyConn 缓冲池创建失败")
@@ -481,6 +690,35 @@ final class KoveEasyConnOutput {
                   let dst = dstOpt else {
                 throw KoveProtocolError.protocolFailure("EasyConn 图像帧分配失败")
             }
+
+            // 优先使用 Accelerate vImage SIMD 高速缩放（~1-2ms），避免 CoreImage 软件渲染占用 30ms+ CPU
+            if orientation == .up && !aspectFit && CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA {
+                CVPixelBufferLockBaseAddress(image, .readOnly)
+                CVPixelBufferLockBaseAddress(dst, [])
+                defer {
+                    CVPixelBufferUnlockBaseAddress(dst, [])
+                    CVPixelBufferUnlockBaseAddress(image, .readOnly)
+                }
+                if let srcBase = CVPixelBufferGetBaseAddress(image),
+                   let dstBase = CVPixelBufferGetBaseAddress(dst) {
+                    var srcBuf = vImage_Buffer(
+                        data: srcBase,
+                        height: vImagePixelCount(srcH),
+                        width: vImagePixelCount(srcW),
+                        rowBytes: CVPixelBufferGetBytesPerRow(image)
+                    )
+                    var dstBuf = vImage_Buffer(
+                        data: dstBase,
+                        height: vImagePixelCount(targetHeight),
+                        width: vImagePixelCount(targetWidth),
+                        rowBytes: CVPixelBufferGetBytesPerRow(dst)
+                    )
+                    if vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageNoFlags)) == kvImageNoError {
+                        return dst
+                    }
+                }
+            }
+
             let bounds = CGRect(x: 0, y: 0, width: CGFloat(targetWidth), height: CGFloat(targetHeight))
             let raw = CIImage(cvPixelBuffer: image)
             let src = orientation == .up ? raw : raw.oriented(forExifOrientation: Int32(orientation.rawValue))
@@ -513,15 +751,17 @@ final class KoveEasyConnOutput {
         private func publishState(_ text: String, peerIP: String?) {
             lock.lock()
             currentSummary = text
+            if let peerIP { activePeerIP = peerIP }
             let conn = connected
             let sf = framesSent
             let sb = bytesSent
+            let ip = peerIP ?? activePeerIP
             lock.unlock()
             let snap = SiqiClusterSnapshot(
                 isRunning: true,
                 controlConnected: conn,
                 videoActive: conn,
-                peerIP: peerIP,
+                peerIP: ip,
                 framesStreamed: sf,
                 bytesStreamed: sb,
                 summary: text
@@ -589,13 +829,30 @@ final class KoveEasyConnOutput {
                     forceKeyframe()
 
                     while active {
-                        lock.lock(); let stillUp = connected; lock.unlock()
+                        lock.lock()
+                        let stillUp = connected
+                        let vidLost = (!videoConnected) ? videoLostSinceUptime : nil
+                        lock.unlock()
                         if !stillUp { break }
+                        if let vidLost, ProcessInfo.processInfo.systemUptime - vidLost > 8.0 {
+                            onLog("450RR 亿联视频通道断开超过 8 秒，准备重新握手")
+                            break
+                        }
                         Thread.sleep(forTimeInterval: 0.5)
                     }
                 } catch {
                     closeAllSockets()
-                    lock.lock(); connected = false; mediaStarted = false; videoConnected = false; lock.unlock()
+                    frameCond.lock()
+                    outputQueue.removeAll(keepingCapacity: true)
+                    waitingForOutputIDR = true
+                    frameCond.broadcast()
+                    frameCond.unlock()
+                    lock.lock()
+                    connected = false
+                    mediaStarted = false
+                    videoConnected = false
+                    videoLostSinceUptime = nil
+                    lock.unlock()
                     if active {
                         publishState("等待 450RR 亿联仪表：\(error.localizedDescription)", peerIP: targetAddr.isEmpty ? nil : targetAddr)
                         Thread.sleep(forTimeInterval: 2.0)
@@ -680,25 +937,249 @@ final class KoveEasyConnOutput {
                 var one: Int32 = 1
                 _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
                 _ = Darwin.setsockopt(clientFD, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+                if port == KoveEasyConnProtocol.portVideo {
+                    var sndBuf: Int32 = 65536
+                    _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
+                }
                 lock.lock()
                 clientFDs.append(clientFD)
-                if port == KoveEasyConnProtocol.portVideo { videoConnected = true }
+                fdWriteLocks[clientFD] = NSLock()
+                var needKF = false
+                if port == KoveEasyConnProtocol.portVideo {
+                    videoSocketFD = clientFD
+                    videoConnected = true
+                    videoLostSinceUptime = nil
+                    needKF = connected
+                }
                 lock.unlock()
+                if needKF {
+                    onLog("450RR 亿联视频通道重连，请求立即发送关键帧")
+                    forceKeyframe()
+                }
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     self?.serveClient(fd: clientFD, port: port, identity: identity)
                 }
             }
         }
 
+        private func sendControlFrame(fd: Int32, command: UInt32, identifier: UInt32 = 0, payload: Data = Data()) throws {
+            let wire = try KoveEasyConnProtocol.control(command, identifier: identifier, payload: payload)
+            try fdWriteLocked(fd, wire)
+        }
+
+        private func sendControlJSON(fd: Int32, command: UInt32, identifier: UInt32, object: [String: Any]) throws {
+            let data = try JSONSerialization.data(withJSONObject: object)
+            try sendControlFrame(fd: fd, command: command, identifier: identifier, payload: data)
+        }
+
+        private func fdWriteLocked(_ fd: Int32, _ wire: Data) throws {
+            lock.lock()
+            let writeLock = fdWriteLocks[fd]
+            lock.unlock()
+            writeLock?.lock()
+            defer { writeLock?.unlock() }
+            try fdWriteAll(fd, wire)
+        }
+
+        private func payloadPreview(_ data: Data) -> String {
+            var trimmed = data
+            while trimmed.last == 0 { trimmed.removeLast() }
+            if trimmed.isEmpty { return "" }
+            if let s = String(data: trimmed, encoding: .utf8),
+               s.unicodeScalars.allSatisfy({ $0.value >= 0x20 || $0 == "\n" || $0 == "\r" || $0 == "\t" }) {
+                return String(s.prefix(160))
+            }
+            return trimmed.prefix(48).map { String(format: "%02X", $0) }.joined()
+        }
+
+        private func p2cExchange(
+            fd: Int32,
+            command: UInt32,
+            payload: Data = Data(),
+            timeoutSeconds: TimeInterval = 3.0
+        ) throws -> KoveEasyConnProtocol.ControlFrame {
+            try sendControlFrame(fd: fd, command: command, identifier: 0, payload: payload)
+            return try KoveEasyConnProtocol.readControl {
+                try self.fdReadExact(fd, count: $0, timeoutSeconds: timeoutSeconds)
+            }
+        }
+
+        private func p2cExchangeJSON(
+            fd: Int32,
+            command: UInt32,
+            object: [String: Any],
+            timeoutSeconds: TimeInterval = 3.0
+        ) throws -> KoveEasyConnProtocol.ControlFrame {
+            let data = try JSONSerialization.data(withJSONObject: object)
+            return try p2cExchange(fd: fd, command: command, payload: data, timeoutSeconds: timeoutSeconds)
+        }
+
+        private func runReverseControlLoop(fd: Int32) throws {
+            for _ in 0..<10 {
+                guard active else { return }
+                lock.lock()
+                let ready = hasNegotiatedCapture
+                let stillOwner = reverseControlFD == fd
+                lock.unlock()
+                if ready || !stillOwner { break }
+                Thread.sleep(forTimeInterval: 0.025)
+            }
+
+            lock.lock()
+            let curW = max(240, negotiatedWidth)
+            let curH = max(240, negotiatedHeight)
+            lock.unlock()
+            let longSide = max(240, max(curW, curH))
+            let shortSide = max(240, min(curW, curH))
+
+            let startupSteps: [(UInt32, [String: Any]?)] = [
+                (KoveEasyConnProtocol.cmdAppState, ["state": 0, "msg": ""]),
+                (KoveEasyConnProtocol.cmdDisplayPortrait, [
+                    "displayRotation": 0, "width": shortSide, "height": longSide,
+                    "enableAccessibility": false, "enableAOAHid": false, "mode": 2
+                ]),
+                (KoveEasyConnProtocol.cmdDisplayLandscape, [
+                    "displayRotation": 1, "width": longSide, "height": shortSide,
+                    "enableAccessibility": false, "enableAOAHid": false, "mode": 1
+                ]),
+                (KoveEasyConnProtocol.cmdDisplaySync, nil),
+                (KoveEasyConnProtocol.cmdMaskVisible, ["isMaskVisible": false]),
+                (KoveEasyConnProtocol.cmdMirrorControl, ["control": 1])
+            ]
+
+            for (cmd, obj) in startupSteps {
+                guard active else { return }
+                do {
+                    let reply: KoveEasyConnProtocol.ControlFrame
+                    if let obj {
+                        reply = try p2cExchangeJSON(fd: fd, command: cmd, object: obj, timeoutSeconds: 3.0)
+                    } else {
+                        reply = try p2cExchange(fd: fd, command: cmd, timeoutSeconds: 3.0)
+                    }
+                    if reply.command != (cmd &+ 1) {
+                        onLog(String(format: "EasyConn P2C 0x%05X 仪表回复 0x%08X", cmd, reply.command))
+                    }
+                } catch KoveProtocolError.timeout {
+                    onLog(String(format: "EasyConn P2C 0x%05X 等待仪表回复超时，转入保活阶段", cmd))
+                    break
+                }
+            }
+
+            onLog("EasyConn 反向控制通道(0x20000)串行初始化完成(\(longSide)×\(shortSide))，启动 2s 保活心跳")
+
+            var lastSentDims = (curW, curH)
+            var loggedFirstHB = false
+            var heartbeatEnabled = true
+
+            while active {
+                lock.lock()
+                let isOwner = (reverseControlFD == fd)
+                lock.unlock()
+                guard isOwner else { return }
+
+                for _ in 0..<20 {
+                    guard active else { return }
+                    lock.lock()
+                    let stillOwner = (reverseControlFD == fd)
+                    lock.unlock()
+                    guard stillOwner else { return }
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
+
+                lock.lock()
+                let curDims = (max(240, negotiatedWidth), max(240, negotiatedHeight))
+                let negotiated = hasNegotiatedCapture
+                lock.unlock()
+                if negotiated && (curDims.0 != lastSentDims.0 || curDims.1 != lastSentDims.1) {
+                    lastSentDims = curDims
+                    let nextLong = max(240, max(curDims.0, curDims.1))
+                    let nextShort = max(240, min(curDims.0, curDims.1))
+                    _ = try p2cExchangeJSON(fd: fd, command: KoveEasyConnProtocol.cmdDisplayPortrait, object: [
+                        "displayRotation": 0, "width": nextShort, "height": nextLong,
+                        "enableAccessibility": false, "enableAOAHid": false, "mode": 2
+                    ])
+                    _ = try p2cExchangeJSON(fd: fd, command: KoveEasyConnProtocol.cmdDisplayLandscape, object: [
+                        "displayRotation": 1, "width": nextLong, "height": nextShort,
+                        "enableAccessibility": false, "enableAOAHid": false, "mode": 1
+                    ])
+                    _ = try p2cExchange(fd: fd, command: KoveEasyConnProtocol.cmdDisplaySync)
+                }
+
+                if heartbeatEnabled {
+                    let hbReply = try p2cExchange(fd: fd, command: KoveEasyConnProtocol.cmdHeartbeat, timeoutSeconds: 4.0)
+                    if hbReply.command == KoveEasyConnProtocol.cmdUnsupported {
+                        heartbeatEnabled = false
+                        onLog("EasyConn 反向通道(0x20000)仪表不支持心跳(0x80000010)，改为静默保持连接")
+                    } else if !loggedFirstHB {
+                        loggedFirstHB = true
+                        onLog(String(format: "EasyConn 反向通道(0x20000)心跳首包应答正常 (0x%08X)", hbReply.command))
+                    }
+                } else {
+                    _ = try KoveEasyConnProtocol.readControl { try self.fdReadExact(fd, count: $0) }
+                }
+            }
+        }
+
         private func serveClient(fd: Int32, port: UInt16, identity: KoveEasyConnIdentity) {
+            var channelLabel = port == KoveEasyConnProtocol.portVideo
+                ? "10920(视频流)"
+                : (port == KoveEasyConnProtocol.portMedia ? "10921(媒体控制)" : "10922(控制)")
+            var loggedAuxDataStart = false
+            var loggedFirstAuxPull = false
+            var loggedFirstVideoFrame = false
+            defer {
+                lock.lock()
+                fdWriteLocks.removeValue(forKey: fd)
+                clientFDs.removeAll { $0 == fd }
+                if fd == reverseControlFD { reverseControlFD = -1 }
+                if fd == primaryControlFD {
+                    primaryControlFD = -1
+                    connected = false
+                }
+                if port == KoveEasyConnProtocol.portVideo && fd == videoSocketFD {
+                    videoSocketFD = -1
+                    videoConnected = false
+                    if connected && videoLostSinceUptime == nil {
+                        videoLostSinceUptime = ProcessInfo.processInfo.systemUptime
+                    }
+                }
+                lock.unlock()
+                _ = Darwin.shutdown(fd, SHUT_RDWR)
+                _ = Darwin.close(fd)
+            }
             do {
                 if port == KoveEasyConnProtocol.portControl {
                     while active {
                         let req = try KoveEasyConnProtocol.readControl { try self.fdReadExact(fd, count: $0) }
+                        if req.command == KoveEasyConnProtocol.cmdUnsupported || (req.command & 0x0F) == 1 {
+                            continue
+                        }
                         switch req.command {
-                        case KoveEasyConnProtocol.cmdChannelControl, KoveEasyConnProtocol.cmdChannelData,
-                             KoveEasyConnProtocol.cmdQuerySpeed, KoveEasyConnProtocol.cmdHeartbeat:
-                            try fdWriteAll(fd, try KoveEasyConnProtocol.control(req.command &+ 1))
+                        case KoveEasyConnProtocol.cmdChannelControl:
+                            channelLabel = "10922(C2P/0x10000)"
+                            lock.lock()
+                            primaryControlFD = fd
+                            lock.unlock()
+                            try sendControlFrame(fd: fd, command: req.command &+ 1, identifier: req.identifier)
+                        case KoveEasyConnProtocol.cmdChannelData:
+                            channelLabel = "10922(P2C/0x20000)"
+                            lock.lock()
+                            reverseControlFD = fd
+                            lock.unlock()
+                            try sendControlFrame(fd: fd, command: req.command &+ 1, identifier: req.identifier)
+                            try runReverseControlLoop(fd: fd)
+                            return
+                        case KoveEasyConnProtocol.cmdQuerySpeed, KoveEasyConnProtocol.cmdRunningLog,
+                             KoveEasyConnProtocol.cmdHeartbeat:
+                            try sendControlFrame(fd: fd, command: req.command &+ 1, identifier: req.identifier)
+                        case KoveEasyConnProtocol.cmdTimeQuery:
+                            let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+                            let offsetMs = Int64(TimeZone.current.secondsFromGMT()) * 1_000
+                            try sendControlJSON(fd: fd, command: req.command &+ 1, identifier: req.identifier, object: [
+                                "time": nowMs,
+                                "currentTime": nowMs + offsetMs,
+                                "currentTimeZone": TimeZone.current.identifier
+                            ])
                         case KoveEasyConnProtocol.cmdClientInfo:
                             let obj = KoveEasyConnProtocol.trimNullJSONObject(req.payload) ?? [:]
                             let huid = (obj["HUID"] ?? obj["huid"]).map { "\($0)" } ?? ""
@@ -707,10 +1188,10 @@ final class KoveEasyConnOutput {
                             let replyObj: [String: Any] = [
                                 "pxcVersion": "1.0.2",
                                 "phoneUUID": identity.phoneID,
-                                "phoneBrand": "Apple",
+                                "phoneBrand": "Android",
                                 "phoneModel": UIDevice.current.model,
                                 "phoneOsVersion": UIDevice.current.systemVersion,
-                                "phoneOs": "iOS",
+                                "phoneOs": "Android",
                                 "package": "net.easyconn.carman",
                                 "versionCode": 10100,
                                 "token": 0,
@@ -718,21 +1199,23 @@ final class KoveEasyConnOutput {
                                 "encryptedHUID": sig.base64EncodedString(),
                                 "bluetoothName": "MoTou",
                                 "supportH264IFrame": true,
-                                "supportFunction": 0,
+                                "supportFunction": 128,
+                                "mirrorRequestReconnect": true,
                                 "appVersionFingerPrint": "motou"
                             ]
-                            let json = try JSONSerialization.data(withJSONObject: replyObj)
-                            try fdWriteAll(fd, try KoveEasyConnProtocol.control(req.command &+ 1, payload: json))
+                            try sendControlJSON(fd: fd, command: req.command &+ 1, identifier: req.identifier, object: replyObj)
+                            onLog("EasyConn 身份认证通过 HUID=\(huid)")
                         case KoveEasyConnProtocol.cmdCheckSN:
                             let obj = KoveEasyConnProtocol.trimNullJSONObject(req.payload) ?? [:]
                             let sn = obj["sn"].map { "\($0)" } ?? ""
-                            try fdWriteAll(fd, try KoveEasyConnProtocol.control(req.command &+ 1))
-                            let res = try JSONSerialization.data(withJSONObject: [
+                            try sendControlFrame(fd: fd, command: req.command &+ 1, identifier: req.identifier)
+                            try sendControlJSON(fd: fd, command: KoveEasyConnProtocol.cmdCheckSNResult, identifier: req.identifier, object: [
                                 "isOk": true, "errCode": 0, "errMsg": "", "id": sn, "client_set": "easy_conn"
                             ])
-                            try fdWriteAll(fd, try KoveEasyConnProtocol.control(KoveEasyConnProtocol.cmdCheckSNResult, payload: res))
                         default:
-                            break
+                            let preview = payloadPreview(req.payload)
+                            onLog(String(format: "EasyConn C2P cmd=0x%08X id=%u body=%@", req.command, req.identifier, preview))
+                            try sendControlFrame(fd: fd, command: req.command &+ 1, identifier: req.identifier)
                         }
                     }
                 } else {
@@ -742,70 +1225,110 @@ final class KoveEasyConnOutput {
                         case KoveEasyConnProtocol.auxConfigCapture:
                             let cfg = try KoveEasyConnProtocol.CaptureConfiguration.parse(req.payload)
                             lock.lock()
+                            let dimsChanged = (negotiatedWidth != cfg.width || negotiatedHeight != cfg.height || negotiatedFPS != cfg.fps)
                             negotiatedWidth = cfg.width
                             negotiatedHeight = cfg.height
                             negotiatedFPS = cfg.fps
-                            encoder?.invalidate()
-                            encoder = nil
-                            pixelBufferPool = nil
+                            hasNegotiatedCapture = true
+                            if dimsChanged {
+                                encoderNeedsReset = true
+                            }
                             lock.unlock()
                             var p = Data()
                             KoveEasyConnProtocol.appendLE(cfg.encoder, to: &p)
                             KoveEasyConnProtocol.appendLE(UInt16(cfg.width), to: &p)
                             KoveEasyConnProtocol.appendLE(UInt16(cfg.height), to: &p)
                             p.append(cfg.extensionFlag)
-                            try fdWriteAll(fd, try KoveEasyConnProtocol.auxiliary(req.command &+ 1, token: req.token, payload: p))
-                            onLog("450RR 亿联协商画幅：\(cfg.width)×\(cfg.height) @ \(cfg.fps) FPS")
+                            try fdWriteLocked(fd, try KoveEasyConnProtocol.auxiliary(req.command &+ 1, token: req.token, payload: p))
+                            forceKeyframe()
+                            onLog("450RR 亿联协商画幅：\(cfg.width)×\(cfg.height) @ \(cfg.fps) FPS (ext=\(cfg.extensionFlag))")
+                        case KoveEasyConnProtocol.auxScreenEvent:
+                            break
                         case KoveEasyConnProtocol.auxGetVersion:
                             var p = Data()
                             KoveEasyConnProtocol.appendLE(UInt32(3), to: &p)
                             KoveEasyConnProtocol.appendLE(UInt32(1), to: &p)
-                            try fdWriteAll(fd, try KoveEasyConnProtocol.auxiliary(req.command &+ 1, token: req.token, payload: p))
+                            try fdWriteLocked(fd, try KoveEasyConnProtocol.auxiliary(req.command &+ 1, token: req.token, payload: p))
                         case KoveEasyConnProtocol.auxMediaHeartbeat:
-                            try fdWriteAll(fd, try KoveEasyConnProtocol.auxiliary(req.command &+ 1, token: req.token))
+                            try fdWriteLocked(fd, try KoveEasyConnProtocol.auxiliary(req.command &+ 1, token: req.token))
                         case KoveEasyConnProtocol.auxConfigExtend:
-                            let json = Data("{\"state\":0}".utf8)
-                            try fdWriteAll(fd, try KoveEasyConnProtocol.auxiliary(req.command &+ 1, token: req.token, payload: json))
+                            let json = Data("{\"state\":0,\"supportFunction\":128}".utf8)
+                            try fdWriteLocked(fd, try KoveEasyConnProtocol.auxiliary(req.command &+ 1, token: req.token, payload: json))
                         case KoveEasyConnProtocol.auxDataStart:
                             lock.lock(); mediaStarted = true; lock.unlock()
-                            try fdWriteAll(fd, try KoveEasyConnProtocol.auxiliary(req.command &+ 1, token: req.token))
-                        case KoveEasyConnProtocol.auxDataNext:
-                            frameCond.lock()
-                            if queuedH264 == nil && active {
-                                _ = frameCond.wait(until: Date().addingTimeInterval(0.2))
+                            try fdWriteLocked(fd, try KoveEasyConnProtocol.auxiliary(req.command &+ 1, token: req.token))
+                            forceKeyframe()
+                            if !loggedAuxDataStart {
+                                loggedAuxDataStart = true
+                                onLog("450RR 亿联收到媒体推流启动 (AUX_DATA_START)")
                             }
-                            let next = queuedH264 ?? (waitingForOutputIDR ? nil : latestIDR)
-                            queuedH264 = nil
+                        case KoveEasyConnProtocol.auxDataNext:
+                            if !loggedFirstAuxPull {
+                                loggedFirstAuxPull = true
+                                onLog("450RR 亿联开始拉取视频帧 (AUX_DATA_NEXT)")
+                            }
+                            frameCond.lock()
+                            if outputQueue.isEmpty && active {
+                                _ = frameCond.wait(until: Date().addingTimeInterval(0.045))
+                            }
+                            let nextFrame: QueuedH264Frame? = outputQueue.isEmpty ? nil : outputQueue.removeFirst()
                             frameCond.unlock()
-                            if let next {
-                                let wire = try KoveEasyConnProtocol.h264Packet(next)
-                                try fdWriteAll(fd, wire)
+                            if let nextFrame {
+                                let wire = try KoveEasyConnProtocol.h264Packet(nextFrame.data)
+                                try fdWriteLocked(fd, wire)
                                 lock.lock()
                                 framesSent += 1
-                                bytesSent += Int64(next.count)
+                                bytesSent += Int64(nextFrame.data.count)
+                                let curFrames = framesSent
+                                let curSummary = currentSummary
                                 lock.unlock()
+                                if !loggedFirstVideoFrame {
+                                    loggedFirstVideoFrame = true
+                                    onLog("450RR 亿联已送出首帧 H.264 (\(nextFrame.data.count)B)")
+                                }
+                                if curFrames == 1 || curFrames % 30 == 0 {
+                                    publishState(curSummary, peerIP: nil)
+                                }
+                            } else {
+                                // 队列暂空时标准返回 4 字节 0，绝不重复回放过期 IDR 破坏 P 帧参考链
+                                try fdWriteLocked(fd, Data([0, 0, 0, 0]))
                             }
                         default:
-                            break
+                            onLog(String(format: "EasyConn AUX unknown cmd=0x%04X (%dB) on port %u", req.command, req.payload.count, port))
+                            try fdWriteLocked(fd, try KoveEasyConnProtocol.auxiliary(KoveEasyConnProtocol.auxUnsupported, token: req.token))
                         }
                     }
                 }
             } catch {
-                lock.lock(); connected = false; lock.unlock()
+                if active {
+                    onLog("EasyConn \(channelLabel) 通道结束: \(error.localizedDescription)")
+                }
             }
         }
 
-        private func fdReadExact(_ fd: Int32, count: Int) throws -> Data {
+        private func fdReadExact(_ fd: Int32, count: Int, timeoutSeconds: TimeInterval? = nil) throws -> Data {
             if count <= 0 { return Data() }
+            let deadline = timeoutSeconds.map { ProcessInfo.processInfo.systemUptime + $0 }
             var buf = Data(count: count)
             var off = 0
             try buf.withUnsafeMutableBytes { raw in
                 guard let base = raw.baseAddress else { return }
                 while off < count {
                     guard active else { throw KoveProtocolError.closed }
+                    var waitMs: Int32 = 500
+                    if let deadline {
+                        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                        guard remaining > 0 else { throw KoveProtocolError.timeout("EasyConn 读取超时") }
+                        waitMs = Int32(max(10, min(500, Int(remaining * 1000))))
+                    }
                     var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                    let r = Darwin.poll(&pfd, 1, 500)
-                    if r == 0 { continue }
+                    let r = Darwin.poll(&pfd, 1, waitMs)
+                    if r == 0 {
+                        if let deadline, ProcessInfo.processInfo.systemUptime >= deadline {
+                            throw KoveProtocolError.timeout("EasyConn 读取超时")
+                        }
+                        continue
+                    }
                     if r < 0 {
                         if errno == EINTR { continue }
                         throw KoveProtocolError.system("EasyConn poll read", errno)
@@ -837,6 +1360,12 @@ final class KoveEasyConnOutput {
 
         private func closeAllSockets() {
             lock.lock()
+            fdWriteLocks.removeAll()
+            primaryControlFD = -1
+            reverseControlFD = -1
+            hasNegotiatedCapture = false
+            videoSocketFD = -1
+            videoLostSinceUptime = nil
             let l = listeningFDs; listeningFDs.removeAll()
             let c = clientFDs; clientFDs.removeAll()
             lock.unlock()

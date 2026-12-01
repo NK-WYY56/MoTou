@@ -32,19 +32,30 @@ public final class KoveEasyConnProtocol {
     public static final int CMD_CHANNEL_CONTROL = 0x10000;
     public static final int CMD_CHANNEL_DATA = 0x20000;
     public static final int CMD_CLIENT_INFO = 0x10010;
+    public static final int CMD_TIME_QUERY = 0x10450;
     public static final int CMD_QUERY_SPEED = 0x10690;
+    public static final int CMD_RUNNING_LOG = 0x10780;
     public static final int CMD_CHECK_SN = 0x103e0;
     public static final int CMD_CHECK_SN_RESULT = 0x201c0;
+    public static final int CMD_DISPLAY_PORTRAIT = 0x20020;
+    public static final int CMD_DISPLAY_LANDSCAPE = 0x20030;
+    public static final int CMD_DISPLAY_SYNC = 0x20050;
+    public static final int CMD_APP_STATE = 0x204c0;
+    public static final int CMD_MIRROR_CONTROL = 0x20590;
+    public static final int CMD_MASK_VISIBLE = 0x205a0;
     public static final int CMD_HEARTBEAT = 0x70000000;
     public static final int CMD_PROBE = 0x70000010;
     public static final int CMD_PROBE_ACK = 0x70000011;
+    public static final int CMD_UNSUPPORTED = 0x80000010;
 
     public static final int AUX_CONFIG_CAPTURE = 16;
+    public static final int AUX_SCREEN_EVENT = 32;
     public static final int AUX_GET_VERSION = 48;
     public static final int AUX_MEDIA_HEARTBEAT = 64;
     public static final int AUX_CONFIG_EXTEND = 96;
     public static final int AUX_DATA_START = 112;
     public static final int AUX_DATA_NEXT = 114;
+    public static final int AUX_UNSUPPORTED = 0x7F02;
 
     public static final int MAX_CONTROL_SIZE = 65_536;
     public static final int MAX_AUX_PAYLOAD = 8_192;

@@ -7,6 +7,7 @@ protocol SiqiSettingsDelegate: AnyObject {
     var isMFiIdentityLoaded: Bool { get }
     var activeWiFiSSID: String { get }
     var selectedBikePreset: SiqiBikePreset { get set }
+    var lastBuiltInBikePreset: SiqiBikePreset { get }
     var customDisplayProfile: SiqiCustomDisplayProfile { get set }
     var koveTargetIP: String { get set }
     var eryaVideoPort: UInt16 { get set }
@@ -41,10 +42,17 @@ final class SiqiSettingsViewController: UIViewController {
     private let scrollView = UIScrollView()
     private let contentStack = UIStackView()
 
-    // Display preset controls
+    // Display preset controls (Protocol vs Custom Resolution are mutually exclusive)
+    private let modeProtocolButton = SiqiButton(title: "车型连接协议", variant: .segmented(selected: true), fontSize: 13, height: 38)
+    private let modeCustomButton = SiqiButton(title: "自定义分辨率", variant: .segmented(selected: false), fontSize: 13, height: 38)
+    private let displayModeHintLabel = SiqiStyle.makeSecondaryLabel("", size: 12)
+    private let protocolModeStack = UIStackView()
+    private let customModeStack = UIStackView()
     private let bikePresetMenuButton = SiqiButton(title: "", variant: .secondary, fontSize: 14, height: 46)
     private let bikeDescLabel = SiqiStyle.makeSecondaryLabel("", size: 12)
     private let koveNetworkConfigButton = SiqiButton(title: "", variant: .secondary, fontSize: 13, height: 42)
+    private let customProfileSummaryLabel = SiqiStyle.makeSecondaryLabel("", size: 12)
+    private let resolutionTunerButton = SiqiButton(title: "手动调节分辨率 / 保存与导出（思骑黑屏适配）  ›", variant: .secondary, fontSize: 13, height: 44)
     private var iconButtons: [SiqiButton] = []
     private var videoModeButtons: [SiqiButton] = []
     private var appearanceButtons: [SiqiButton] = []
@@ -145,8 +153,28 @@ final class SiqiSettingsViewController: UIViewController {
         card.stack.spacing = 10
         card.stack.addArrangedSubview(SiqiStyle.makeKicker("仪表画面参数"))
 
-        // 车型仪表预设：原生悬浮弹出菜单切换（带勾选 ✓）
-        card.stack.addArrangedSubview(SiqiStyle.makeSectionTitle("车型仪表预设"))
+        // 互斥模式切换：车型连接协议 vs 自定义分辨率（二选一，不可同时启用）
+        modeProtocolButton.addAction(UIAction { [weak self] _ in
+            guard let self, let d = self.delegate else { return }
+            guard d.selectedBikePreset == .custom else { return }
+            UISelectionFeedbackGenerator().selectionChanged()
+            d.selectedBikePreset = d.lastBuiltInBikePreset
+            self.refreshState()
+        }, for: .touchUpInside)
+        modeCustomButton.addAction(UIAction { [weak self] _ in
+            guard let self, let d = self.delegate else { return }
+            guard d.selectedBikePreset != .custom else { return }
+            UISelectionFeedbackGenerator().selectionChanged()
+            d.selectedBikePreset = .custom
+            self.refreshState()
+        }, for: .touchUpInside)
+        card.stack.addArrangedSubview(horizontalRow([modeProtocolButton, modeCustomButton], spacing: 8))
+        card.stack.addArrangedSubview(displayModeHintLabel)
+
+        // 模式 A：内置车型连接协议（原生悬浮弹出菜单切换，带勾选 ✓，不含自定义分辨率）
+        protocolModeStack.axis = .vertical
+        protocolModeStack.spacing = 10
+        protocolModeStack.addArrangedSubview(SiqiStyle.makeSectionTitle("选择车型 / 连接协议"))
         bikePresetMenuButton.contentHorizontalAlignment = .leading
         bikePresetMenuButton.contentEdgeInsets = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 38)
         bikePresetMenuButton.showsMenuAsPrimaryAction = true
@@ -165,24 +193,17 @@ final class SiqiSettingsViewController: UIViewController {
             chevron.trailingAnchor.constraint(equalTo: bikePresetMenuButton.trailingAnchor, constant: -14),
             chevron.centerYAnchor.constraint(equalTo: bikePresetMenuButton.centerYAnchor)
         ])
-        card.stack.addArrangedSubview(bikePresetMenuButton)
-        card.stack.addArrangedSubview(bikeDescLabel)
+        protocolModeStack.addArrangedSubview(bikePresetMenuButton)
+        protocolModeStack.addArrangedSubview(bikeDescLabel)
 
         koveNetworkConfigButton.addAction(UIAction { [weak self] _ in
             self?.showKoveNetworkConfigAlert()
         }, for: .touchUpInside)
-        card.stack.addArrangedSubview(koveNetworkConfigButton)
+        protocolModeStack.addArrangedSubview(koveNetworkConfigButton)
 
-        // 手动调节分辨率 / 保存与导出（解决其他思骑仪表黑屏与拉伸）
-        let tunerBtn = SiqiButton(title: "手动调节分辨率 / 保存与导出（黑屏适配）  ›", variant: .secondary, fontSize: 13, height: 42)
-        tunerBtn.addAction(UIAction { [weak self] _ in
-            self?.openResolutionTuner()
-        }, for: .touchUpInside)
-        card.stack.addArrangedSubview(tunerBtn)
-
-        // Icon size (3 options matching Android: 1024×448 / 1280×560 / 1536×672)
-        card.stack.addArrangedSubview(spacer(4))
-        card.stack.addArrangedSubview(SiqiStyle.makeSectionTitle("CarPlay 图标大小"))
+        // Icon size (applies to built-in vehicle protocols; custom resolution sets canvas directly)
+        protocolModeStack.addArrangedSubview(spacer(2))
+        protocolModeStack.addArrangedSubview(SiqiStyle.makeSectionTitle("CarPlay 图标大小"))
         iconButtons = SiqiIconSizePreset.allCases.map { preset in
             let btn = SiqiButton(title: preset.title, variant: .segmented(selected: false), fontSize: 12, height: 40)
             btn.addAction(UIAction { [weak self] _ in
@@ -191,7 +212,30 @@ final class SiqiSettingsViewController: UIViewController {
             }, for: .touchUpInside)
             return btn
         }
-        card.stack.addArrangedSubview(horizontalRow(iconButtons, spacing: 8))
+        protocolModeStack.addArrangedSubview(horizontalRow(iconButtons, spacing: 8))
+        card.stack.addArrangedSubview(protocolModeStack)
+
+        // 模式 B：自定义分辨率（与车型连接协议互斥，专供其他思骑仪表黑屏/拉伸调试）
+        customModeStack.axis = .vertical
+        customModeStack.spacing = 10
+        let customSummaryBox = UIView()
+        customSummaryBox.backgroundColor = SiqiStyle.button.withAlphaComponent(0.6)
+        customSummaryBox.layer.cornerRadius = 12
+        customSummaryBox.layer.cornerCurve = .continuous
+        customProfileSummaryLabel.translatesAutoresizingMaskIntoConstraints = false
+        customSummaryBox.addSubview(customProfileSummaryLabel)
+        NSLayoutConstraint.activate([
+            customProfileSummaryLabel.topAnchor.constraint(equalTo: customSummaryBox.topAnchor, constant: 10),
+            customProfileSummaryLabel.bottomAnchor.constraint(equalTo: customSummaryBox.bottomAnchor, constant: -10),
+            customProfileSummaryLabel.leadingAnchor.constraint(equalTo: customSummaryBox.leadingAnchor, constant: 12),
+            customProfileSummaryLabel.trailingAnchor.constraint(equalTo: customSummaryBox.trailingAnchor, constant: -12)
+        ])
+        customModeStack.addArrangedSubview(customSummaryBox)
+        resolutionTunerButton.addAction(UIAction { [weak self] _ in
+            self?.openResolutionTuner()
+        }, for: .touchUpInside)
+        customModeStack.addArrangedSubview(resolutionTunerButton)
+        card.stack.addArrangedSubview(customModeStack)
 
         // Stream encoding mode
         card.stack.addArrangedSubview(spacer(4))
@@ -427,16 +471,28 @@ final class SiqiSettingsViewController: UIViewController {
 
     private func refreshState() {
         guard let d = delegate else { return }
-        rebuildBikePresetMenu()
-        bikeDescLabel.text = d.selectedBikePreset.description
-        koveNetworkConfigButton.isHidden = (d.selectedBikePreset.transport == .thinkerRide)
-        let netTitle = d.selectedBikePreset.transport == .easyConn
-            ? "亿联仪表直连 IP（留空或默认则自动发现）：\(d.koveTargetIP == "192.168.4.1" ? "自动发现/网关" : d.koveTargetIP)  ›"
-            : "625X / Erya 直连 IP 与端口：\(d.koveTargetIP) (\(d.eryaVideoPort)/\(d.eryaControlPort))  ›"
-        koveNetworkConfigButton.setTitle(netTitle, for: .normal)
+        let isCustom = d.selectedBikePreset == .custom
+        modeProtocolButton.apply(variant: .segmented(selected: !isCustom))
+        modeCustomButton.apply(variant: .segmented(selected: isCustom))
+        protocolModeStack.isHidden = isCustom
+        customModeStack.isHidden = !isCustom
 
-        for (idx, btn) in iconButtons.enumerated() {
-            btn.apply(variant: .segmented(selected: idx == d.selectedIconPreset.rawValue))
+        if isCustom {
+            displayModeHintLabel.text = "已启用「自定义分辨率」（与车型连接协议互斥，走思骑通用协议）；如需亿联 / 625X / Erya 请切回左侧「车型连接协议」。"
+            let p = d.customDisplayProfile.sanitized()
+            customProfileSummaryLabel.text = "当前自定义配置：\(p.bikeName)\n仪表推流 \(p.streamWidth)×\(p.streamHeight) · CarPlay 画布 \(p.carPlayWidth)×\(p.carPlayHeight) · 视口 y=\(p.viewportTop), h=\(p.viewportHeight) · \(p.widthPhysicalMM)mm"
+        } else {
+            displayModeHintLabel.text = "与「自定义分辨率」互斥：当前严格按所选车型协议与实车标定/协商分辨率运行。"
+            rebuildBikePresetMenu()
+            bikeDescLabel.text = d.selectedBikePreset.description
+            koveNetworkConfigButton.isHidden = (d.selectedBikePreset.transport == .thinkerRide)
+            let netTitle = d.selectedBikePreset.transport == .easyConn
+                ? "亿联仪表直连 IP（留空或默认则自动发现）：\(d.koveTargetIP == "192.168.4.1" ? "自动发现/网关" : d.koveTargetIP)  ›"
+                : "625X / Erya 直连 IP 与端口：\(d.koveTargetIP) (\(d.eryaVideoPort)/\(d.eryaControlPort))  ›"
+            koveNetworkConfigButton.setTitle(netTitle, for: .normal)
+            for (idx, btn) in iconButtons.enumerated() {
+                btn.apply(variant: .segmented(selected: idx == d.selectedIconPreset.rawValue))
+            }
         }
         for (idx, btn) in videoModeButtons.enumerated() {
             btn.apply(variant: .segmented(selected: idx == d.selectedVideoMode.rawValue))
@@ -548,9 +604,11 @@ final class SiqiSettingsViewController: UIViewController {
     }
 
     private func rebuildBikePresetMenu() {
-        let current = delegate?.selectedBikePreset ?? .kove450RR
-        bikePresetMenuButton.setTitle("当前车型：\(current.title)", for: .normal)
-        let actions = SiqiBikePreset.allCases.map { preset in
+        let current = delegate?.selectedBikePreset == .custom
+            ? (delegate?.lastBuiltInBikePreset ?? .kove450RR)
+            : (delegate?.selectedBikePreset ?? .kove450RR)
+        bikePresetMenuButton.setTitle("当前协议：\(current.title)", for: .normal)
+        let actions = SiqiBikePreset.builtInProtocolPresets.map { preset in
             UIAction(
                 title: preset.title,
                 state: preset == current ? .on : .off

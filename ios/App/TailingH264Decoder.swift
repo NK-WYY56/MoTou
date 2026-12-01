@@ -141,8 +141,7 @@ final class TailingH264Decoder {
 
         let attributes: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
-            kCVPixelBufferMetalCompatibilityKey: true
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
         ]
         var record = VTDecompressionOutputCallbackRecord(
             decompressionOutputCallback: tailingDecompressionCallback,

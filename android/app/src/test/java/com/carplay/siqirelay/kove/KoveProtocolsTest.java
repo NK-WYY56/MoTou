@@ -132,5 +132,38 @@ public class KoveProtocolsTest {
         verifier.init(javax.crypto.Cipher.DECRYPT_MODE, id.publicKey);
         byte[] decrypted = verifier.doFinal(sig);
         assertEquals("HUID-450RR-TEST", new String(decrypted, StandardCharsets.UTF_8));
+
+        byte[] mirrorCtrl = KoveEasyConnProtocol.control(KoveEasyConnProtocol.CMD_MIRROR_CONTROL, 6,
+                "{\"control\":1}".getBytes(StandardCharsets.UTF_8));
+        KoveEasyConnProtocol.ControlFrame mirrorDecoded = KoveEasyConnProtocol.readControl(new ByteArrayInputStream(mirrorCtrl));
+        assertEquals(0x20590, mirrorDecoded.command);
+        assertEquals(6, mirrorDecoded.identifier);
+        assertEquals(0x10450, KoveEasyConnProtocol.CMD_TIME_QUERY);
+        assertEquals(0x80000010, KoveEasyConnProtocol.CMD_UNSUPPORTED);
+        assertEquals(32, KoveEasyConnProtocol.AUX_SCREEN_EVENT);
+        assertEquals(0x7F02, KoveEasyConnProtocol.AUX_UNSUPPORTED);
+
+        com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.BikePresetSpec universal =
+                com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.getPresetSpec(
+                        com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.MODEL_GENERIC_EASYCONN);
+        assertEquals(com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.TRANSPORT_EASYCONN, universal.transport);
+        assertEquals("MOTOU", universal.oemLabel);
+
+        com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.BikePresetSpec[] builtIn =
+                com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.getBuiltInProtocolPresets();
+        assertEquals(7, builtIn.length);
+        for (com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.BikePresetSpec s : builtIn) {
+            assertNotEquals(com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.MODEL_CUSTOM, s.id);
+            assertNotNull(s.projectionEntryGuide);
+            assertFalse(s.projectionEntryGuide.isEmpty());
+        }
+        assertTrue(com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.getPresetSpec(
+                com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.MODEL_KOVE_450RR)
+                .projectionEntryGuide.contains("长按左侧手把「上键」"));
+        assertTrue(com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.getPresetSpec(
+                com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.MODEL_KOVE_450RR_EASYCONN)
+                .projectionEntryGuide.contains("长按左侧手把「上键」"));
+        assertEquals(1_400_000, KoveEasyConnServer.recommendedBitrate(800, 480, 25));
+        assertEquals(2_500_000, KoveEasyConnServer.recommendedBitrate(1280, 640, 30));
     }
 }

@@ -107,11 +107,17 @@ enum CarPlayInfo {
         return info
     }
 
-    /// Width of a square PNG from its IHDR chunk; nil unless it is square and at most 192 px.
+    /// Width of a square standard PNG from its IHDR chunk; nil unless PNG signature + IHDR are valid, square, and at most 192 px.
     static func vehicleButtonSize(in config: ReceiverConfiguration) -> Int? {
         guard let png = config.oemIconPNG else { return nil }
+        return standardSquarePNGSize(png)
+    }
+
+    static func standardSquarePNGSize(_ png: Data) -> Int? {
         let bytes = [UInt8](png.prefix(24))
-        guard bytes.count == 24, bytes[0] == 0x89, bytes[1] == 0x50 else { return nil }
+        guard bytes.count == 24,
+              bytes[0...7] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+              bytes[12...15] == [0x49, 0x48, 0x44, 0x52] else { return nil }
         let width = bytes[16..<20].reduce(0) { $0 << 8 | Int($1) }, height = bytes[20..<24].reduce(0) { $0 << 8 | Int($1) }
         return width == height && (1...192).contains(width) ? width : nil
     }

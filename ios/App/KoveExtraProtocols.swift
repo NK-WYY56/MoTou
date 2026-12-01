@@ -159,6 +159,24 @@ final class KoveTCPSocket: @unchecked Sendable {
         return out
     }
 
+    /// Reads 1 byte if available within `timeoutMs`; returns `nil` on timeout without closing.
+    func readOptionalByte(timeoutMs: Int) throws -> UInt8? {
+        let sockFD = try currentFD()
+        var pfd = pollfd(fd: sockFD, events: Int16(POLLIN), revents: 0)
+        let ready = Darwin.poll(&pfd, 1, Int32(max(1, timeoutMs)))
+        if ready == 0 { return nil }
+        if ready < 0 {
+            if errno == EINTR { return nil }
+            throw KoveProtocolError.system("poll optional read", errno)
+        }
+        var byte: UInt8 = 0
+        let n = Darwin.recv(sockFD, &byte, 1, 0)
+        if n == 1 { return byte }
+        if n == 0 { throw KoveProtocolError.closed }
+        if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR { return nil }
+        throw KoveProtocolError.system("recv optional", errno)
+    }
+
     func close() {
         fdLock.lock()
         let sockFD = fd
@@ -210,8 +228,11 @@ enum KoveYunmoProtocol {
             }
         }
         writeLE(UInt32(image.count), at: 8, bytes: 4)
-        let checksum16 = image.reduce(UInt32(0)) { ($0 + UInt32($1)) & 0xFFFF }
-        writeLE(checksum16, at: 12, bytes: 2)
+        var sum32: UInt32 = 0
+        image.withUnsafeBytes { raw in
+            for b in raw { sum32 &+= UInt32(b) }
+        }
+        writeLE(sum32 & 0xFFFF, at: 12, bytes: 2)
         writeLE(id, at: 16, bytes: 4)
 
         var out = Data(header)
@@ -223,33 +244,129 @@ enum KoveYunmoProtocol {
     }
 
     static func read(diagnostic: (String) -> Void = { _ in }, _ read: (Int) throws -> Data) throws -> Frame {
-        var header = [UInt8](try read(8))
-        var slips = 0
-        while !(header[0] == 0xFE && header[1] == 0xFE && header[2] == 0xFE && header[3] == 0xFE && header[4] != 0xFE) {
-            guard slips < 4096 else {
-                throw KoveProtocolError.protocolFailure("Yunmo 同步失败")
+        var pushback: UInt8? = nil
+        return try self.read(diagnostic: diagnostic, tolerateChecksumMismatch: false, pushback: &pushback, read)
+    }
+
+    static func hex(_ data: Data, limit: Int = 32) -> String {
+        hex([UInt8](data), limit: limit)
+    }
+
+    private static func hex(_ bytes: [UInt8], limit: Int = 32) -> String {
+        let shown = bytes.prefix(limit).map { String(format: "%02x", $0) }.joined(separator: " ")
+        return bytes.count > limit ? "\(shown) ...(\(bytes.count)B)" : shown
+    }
+
+    static func read(
+        diagnostic: (String) -> Void = { _ in },
+        tolerateChecksumMismatch: Bool,
+        pushback: inout UInt8?,
+        readOptionalTrailer: (() throws -> UInt8?)? = nil,
+        _ read: (Int) throws -> Data
+    ) throws -> Frame {
+        func readNext(_ count: Int) throws -> Data {
+            if count <= 0 { return Data() }
+            if let b = pushback {
+                pushback = nil
+                if count == 1 { return Data([b]) }
+                return Data([b]) + (try read(count - 1))
             }
-            header.removeFirst()
-            header.append([UInt8](try read(1))[0])
-            slips += 1
+            return try read(count)
         }
-        let cmd = header[4]
-        let hi = header[5]
-        let lo = header[6]
-        let length = (Int(hi) << 8) | Int(lo)
-        guard length <= 10240, header[7] == hi &+ lo else {
-            throw KoveProtocolError.protocolFailure("Yunmo 帧长度校验失败")
+
+        var header = [UInt8](try readNext(8))
+        var slips = 0
+        while true {
+            while !(header[0] == 0xFE && header[1] == 0xFE && header[2] == 0xFE && header[3] == 0xFE && header[4] != 0xFE) {
+                guard slips < 4096 else {
+                    throw KoveProtocolError.protocolFailure("Yunmo 同步失败")
+                }
+                header.removeFirst()
+                header.append([UInt8](try readNext(1))[0])
+                slips += 1
+            }
+
+            let cmd = header[4]
+            let hi = header[5]
+            let lo = header[6]
+            let length = (Int(hi) << 8) | Int(lo)
+            guard length <= 10240, header[7] == hi &+ lo else {
+                if !tolerateChecksumMismatch {
+                    throw KoveProtocolError.protocolFailure("Yunmo 帧长度校验失败")
+                }
+                diagnostic(String(format: "Yunmo 帧头长度异常 hdr=[%@] (slips=%d)", hex(header), slips))
+                guard slips < 4096 else {
+                    throw KoveProtocolError.protocolFailure("Yunmo 同步失败")
+                }
+                header.removeFirst()
+                header.append([UInt8](try readNext(1))[0])
+                slips += 1
+                continue
+            }
+
+            let body = try readNext(length)
+            let knownCmd = cmd == 0x32 || cmd == 0x33 || cmd == 0x34 || cmd == 0xA0 || cmd == 0xB0
+            let trailerOpt: UInt8?
+            if tolerateChecksumMismatch, knownCmd, let readOptionalTrailer {
+                if let b = pushback {
+                    pushback = nil
+                    trailerOpt = b
+                } else {
+                    trailerOpt = try readOptionalTrailer()
+                }
+            } else {
+                trailerOpt = [UInt8](try readNext(1))[0]
+            }
+            guard let trailer = trailerOpt else {
+                diagnostic(String(format: "Yunmo 无尾校验字节 cmd=0x%02X len=%d，立即交付帧", cmd, length))
+                if slips > 0 {
+                    diagnostic("Yunmo resynchronized after \(slips) bytes")
+                }
+                return Frame(command: cmd, payload: body)
+            }
+            let bodyBytes = [UInt8](body)
+            let stdSum = (Data([cmd, hi, lo, header[7]]) + body).reduce(UInt8(0), &+)
+            if trailer != stdSum {
+                let noLenChkSum = (Data([cmd, hi, lo]) + body).reduce(UInt8(0), &+)
+                let bodyOnlySum = body.reduce(UInt8(0), &+)
+                let withSyncSum = stdSum &+ 0xF8 // 4 * 0xFE mod 256
+                let xorSum = ([cmd, hi, lo, header[7]] + bodyBytes).reduce(UInt8(0), ^)
+                let detail = String(
+                    format: "Yunmo 校验和差异 cmd=0x%02X len=%d got=0x%02X calc=0x%02X (noLen=0x%02X body=0x%02X sync=0x%02X xor=0x%02X) hdr=[%@] body=[%@]",
+                    cmd, length, trailer, stdSum, noLenChkSum, bodyOnlySum, withSyncSum, xorSum,
+                    hex(header), hex(bodyBytes)
+                )
+                diagnostic(detail)
+                if !tolerateChecksumMismatch {
+                    throw KoveProtocolError.protocolFailure("Yunmo 帧校验和失败")
+                }
+                let altMatch = trailer == noLenChkSum
+                    || trailer == bodyOnlySum
+                    || trailer == withSyncSum
+                    || trailer == xorSum
+                    || trailer == 0x00
+                if !altMatch && trailer == 0xFE {
+                    pushback = 0xFE
+                }
+                if knownCmd || altMatch {
+                    if slips > 0 {
+                        diagnostic("Yunmo resynchronized after \(slips) bytes")
+                    }
+                    return Frame(command: cmd, payload: body)
+                }
+                guard slips < 4096 else {
+                    throw KoveProtocolError.protocolFailure("Yunmo 同步失败")
+                }
+                header = [UInt8](try readNext(8))
+                slips += 1
+                continue
+            }
+
+            if slips > 0 {
+                diagnostic("Yunmo resynchronized after \(slips) bytes")
+            }
+            return Frame(command: cmd, payload: body)
         }
-        let body = try read(length)
-        let checksum = [UInt8](try read(1))[0]
-        let calc = (Data([cmd, hi, lo, header[7]]) + body).reduce(UInt8(0), &+)
-        guard calc == checksum else {
-            throw KoveProtocolError.protocolFailure("Yunmo 帧校验和失败")
-        }
-        if slips > 0 {
-            diagnostic("Yunmo resynchronized after \(slips) bytes")
-        }
-        return Frame(command: cmd, payload: body)
     }
 
     static func dimensions(_ data: Data) -> (width: Int, height: Int)? {
@@ -441,6 +558,7 @@ protocol KoveJpegTransportConnection: AnyObject {
     var isConnected: Bool { get }
     var canSendNextFrame: Bool { get }
     var negotiatedSize: (width: Int, height: Int) { get }
+    var onReadyForNextFrame: (() -> Void)? { get set }
     func sendJPEG(_ jpeg: Data)
     func stop()
 }
@@ -455,11 +573,20 @@ final class KoveYunmoConnection: KoveJpegTransportConnection, @unchecked Sendabl
     private var width = 640
     private var height = 480
     private var confirmed = false
+    private var simpleNaviActive = false
     private var sent: Int64 = -1
+    private var pendingSends: Int64 = 0
     private var acked: Int64 = -1
     private var lastAckUptime = ProcessInfo.processInfo.systemUptime
+    private var sentTimestamps: [Int64: TimeInterval] = [:]
     private var sentFrames: Int64 = 0
     private var sentBytes: Int64 = 0
+    private var readyHandler: (() -> Void)?
+
+    var onReadyForNextFrame: (() -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return readyHandler }
+        set { lock.lock(); readyHandler = newValue; lock.unlock() }
+    }
 
     var isConnected: Bool {
         lock.lock(); defer { lock.unlock() }
@@ -468,7 +595,7 @@ final class KoveYunmoConnection: KoveJpegTransportConnection, @unchecked Sendabl
 
     var canSendNextFrame: Bool {
         lock.lock(); defer { lock.unlock() }
-        return running && connected && socket != nil && (sent - acked) < 2
+        return running && connected && !simpleNaviActive && socket != nil && (sent + pendingSends - acked) < 2
     }
 
     var negotiatedSize: (width: Int, height: Int) {
@@ -490,6 +617,8 @@ final class KoveYunmoConnection: KoveJpegTransportConnection, @unchecked Sendabl
         connected = false
         width = 640
         height = 480
+        pendingSends = 0
+        sentTimestamps.removeAll()
         lock.unlock()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -505,20 +634,37 @@ final class KoveYunmoConnection: KoveJpegTransportConnection, @unchecked Sendabl
     }
 
     func sendJPEG(_ jpeg: Data) {
+        let sock: KoveTCPSocket
+        let frameId: UInt32
+        let frameSeq: Int64
+        lock.lock()
+        guard running, connected, !simpleNaviActive, let s = socket, (sent + pendingSends - acked) < 2 else {
+            lock.unlock()
+            return
+        }
+        if sent < 0 && pendingSends == 0 { lastAckUptime = ProcessInfo.processInfo.systemUptime }
+        pendingSends += 1
+        frameSeq = sent + pendingSends
+        frameId = UInt32(truncatingIfNeeded: frameSeq)
+        sock = s
+        lock.unlock()
+
         sendQueue.async { [weak self] in
             guard let self else { return }
-            let sock: KoveTCPSocket
-            let frameId: UInt32
+            let sendNow = ProcessInfo.processInfo.systemUptime
             self.lock.lock()
-            guard self.running, self.connected, let s = self.socket, (self.sent - self.acked) < 2 else {
-                self.lock.unlock()
-                return
+            let stillValid = self.running && self.connected && !self.simpleNaviActive && self.socket === sock
+            self.pendingSends = max(0, self.pendingSends - 1)
+            if stillValid {
+                if frameSeq > self.sent { self.sent = frameSeq }
+                self.sentTimestamps[frameSeq] = sendNow
+                if self.sentTimestamps.count > 16 {
+                    let cutoff = frameSeq - 8
+                    self.sentTimestamps = self.sentTimestamps.filter { $0.key >= cutoff }
+                }
             }
-            if self.sent < 0 { self.lastAckUptime = ProcessInfo.processInfo.systemUptime }
-            self.sent += 1
-            frameId = UInt32(truncatingIfNeeded: self.sent)
-            sock = s
             self.lock.unlock()
+            guard stillValid else { return }
 
             do {
                 let packet = try KoveYunmoProtocol.jpeg(jpeg, id: frameId)
@@ -526,13 +672,7 @@ final class KoveYunmoConnection: KoveJpegTransportConnection, @unchecked Sendabl
                 self.lock.lock()
                 self.sentFrames += 1
                 self.sentBytes += Int64(jpeg.count)
-                let frames = self.sentFrames
-                let bytes = self.sentBytes
                 self.lock.unlock()
-                if frames == 1 || frames % 30 == 0 {
-                    // Caller reads stats via snapshot polling; avoid excessive log spam
-                    _ = (frames, bytes)
-                }
             } catch {
                 sock.close()
             }
@@ -581,10 +721,13 @@ final class KoveYunmoConnection: KoveJpegTransportConnection, @unchecked Sendabl
                 socket = sock
                 connected = false
                 confirmed = false
+                simpleNaviActive = false
                 width = 640
                 height = 480
                 sent = -1
+                pendingSends = 0
                 acked = -1
+                sentTimestamps.removeAll()
                 sentFrames = 0
                 sentBytes = 0
                 lock.unlock()
@@ -594,49 +737,155 @@ final class KoveYunmoConnection: KoveJpegTransportConnection, @unchecked Sendabl
                 var readerErr: Error?
                 var readerDone = false
                 var reportedDim: (Int, Int)?
+                var loggedShapes = Set<String>()
+                var ackCount: Int64 = 0
+                var ackWindowStart = ProcessInfo.processInfo.systemUptime
+                var ackWindowCount: Int64 = 0
+                var ackRttSumMs: Double = 0
+                var ackRttSamples: Int = 0
+                let logShapeOnce: (String, () -> String) -> Void = { key, builder in
+                    let shouldLog: Bool = {
+                        self.lock.lock(); defer { self.lock.unlock() }
+                        return loggedShapes.insert(key).inserted
+                    }()
+                    if shouldLog {
+                        onLog(builder())
+                    }
+                }
 
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     guard let self else { return }
+                    var pushback: UInt8? = nil
                     do {
                         while self.isRunning() {
-                            let f = try KoveYunmoProtocol.read(diagnostic: onLog) { try sock.readExact($0, timeoutSeconds: 15) }
+                            let f = try KoveYunmoProtocol.read(
+                                diagnostic: { msg in logShapeOnce("diag:\(msg.prefix(48))") { msg } },
+                                tolerateChecksumMismatch: true,
+                                pushback: &pushback,
+                                readOptionalTrailer: { try sock.readOptionalByte(timeoutMs: 8) }
+                            ) {
+                                try sock.readExact($0, timeoutSeconds: self.isConnected ? 3600 : 15)
+                            }
+                            var notifyReady = false
                             readCond.lock()
                             switch f.command {
-                            case 0x32, 0x33:
+                            case 0x32:
+                                logShapeOnce("32:\(f.payload.count)") {
+                                    "Yunmo 收到 0x32 (\(f.payload.count)B): [\(KoveYunmoProtocol.hex(f.payload))]"
+                                }
                                 if let dims = KoveYunmoProtocol.dimensions(f.payload) {
                                     reportedDim = dims
                                     self.lock.lock()
                                     self.width = dims.width
                                     self.height = dims.height
                                     self.lock.unlock()
+                                    onLog("Yunmo 仪表上报画幅(0x32)：\(dims.width)×\(dims.height)")
+                                }
+                            case 0x33:
+                                logShapeOnce("33:\(f.payload.count)") {
+                                    "Yunmo 收到 0x33 (\(f.payload.count)B): [\(KoveYunmoProtocol.hex(f.payload))]"
+                                }
+                                if let dims = KoveYunmoProtocol.dimensions(f.payload) {
+                                    reportedDim = dims
+                                    self.lock.lock()
+                                    self.width = dims.width
+                                    self.height = dims.height
+                                    self.lock.unlock()
+                                    onLog("Yunmo 仪表上报画幅(0x33)：\(dims.width)×\(dims.height)")
+                                }
+                                var becameConfirmed = false
+                                self.lock.lock()
+                                if !self.confirmed {
+                                    self.confirmed = true
+                                    self.sent = -1
+                                    self.pendingSends = 0
+                                    self.acked = -1
+                                    self.sentTimestamps.removeAll()
+                                    self.lastAckUptime = ProcessInfo.processInfo.systemUptime
+                                    becameConfirmed = true
+                                }
+                                self.lock.unlock()
+                                if becameConfirmed {
+                                    onLog("Yunmo 仪表已确认地图投屏模式 (0x33)")
                                 }
                             case 0xA0:
                                 let op = f.payload.first ?? 0xFF
                                 if op == 6 {
                                     self.lock.lock()
                                     self.confirmed = true
+                                    self.simpleNaviActive = false
+                                    self.sent = -1
+                                    self.pendingSends = 0
+                                    self.acked = -1
+                                    self.sentTimestamps.removeAll()
+                                    self.lastAckUptime = ProcessInfo.processInfo.systemUptime
                                     self.lock.unlock()
-                                } else if op == 5 || op == 2 {
-                                    readerErr = KoveProtocolError.protocolFailure("Yunmo 仪表已退出投屏")
-                                } else if let id = KoveYunmoProtocol.ack(f.payload) {
+                                    notifyReady = true
+                                    onLog("Yunmo 仪表进入全屏投屏模式 (0xA0{6})")
+                                } else if op == 5 {
                                     self.lock.lock()
-                                    if Int64(id) <= self.sent && Int64(id) > self.acked {
-                                        self.acked = Int64(id)
-                                        self.lastAckUptime = ProcessInfo.processInfo.systemUptime
+                                    self.simpleNaviActive = true
+                                    self.lock.unlock()
+                                    onLog("Yunmo 仪表切换至简图箭头模式 (0xA0{5})，暂停推图")
+                                } else if op == 2 {
+                                    readerErr = KoveProtocolError.protocolFailure("Yunmo 仪表已退出投屏 (0xA0{2})")
+                                } else if let id = KoveYunmoProtocol.ack(f.payload) {
+                                    let now = ProcessInfo.processInfo.systemUptime
+                                    var rttMs: Double?
+                                    self.lock.lock()
+                                    let ackSeq = Int64(id)
+                                    if ackSeq <= self.sent && ackSeq > self.acked {
+                                        self.acked = ackSeq
+                                        self.lastAckUptime = now
+                                        notifyReady = true
+                                        if let sentAt = self.sentTimestamps.removeValue(forKey: ackSeq) {
+                                            rttMs = max(0, (now - sentAt) * 1000.0)
+                                        }
                                     }
                                     let sf = self.sentFrames
                                     let sb = self.sentBytes
                                     self.lock.unlock()
+                                    ackCount += 1
+                                    ackWindowCount += 1
+                                    if let rttMs {
+                                        ackRttSumMs += rttMs
+                                        ackRttSamples += 1
+                                    }
+                                    if ackCount == 1 {
+                                        ackWindowStart = now
+                                        ackWindowCount = 0
+                                        let rttText = rttMs.map { String(format: ", RTT %.0f ms", $0) } ?? ""
+                                        onLog("Yunmo 收到首帧图片确认 ACK frameId=\(id)\(rttText)")
+                                    } else if ackCount % 60 == 0 {
+                                        let elapsed = max(0.05, now - ackWindowStart)
+                                        let realFPS = Double(ackWindowCount) / elapsed
+                                        let avgRtt = ackRttSamples > 0 ? ackRttSumMs / Double(ackRttSamples) : 0
+                                        onLog(String(format: "Yunmo 已收到 %lld 次 ACK (frameId=%u, 仪表实测 %.1f FPS, 平均 ACK %.0f ms)", ackCount, id, realFPS, avgRtt))
+                                        ackWindowStart = now
+                                        ackWindowCount = 0
+                                        ackRttSumMs = 0
+                                        ackRttSamples = 0
+                                    }
                                     onStats(sf, sb)
+                                } else {
+                                    logShapeOnce("A0:\(op):\(f.payload.count)") {
+                                        String(format: "Yunmo 未识别 0xA0 帧 (len=%d): [%@]", f.payload.count, KoveYunmoProtocol.hex(f.payload))
+                                    }
                                 }
                             case 0x34:
-                                readerErr = KoveProtocolError.protocolFailure("Yunmo 仪表拒绝显示请求")
+                                onLog("Yunmo 收到拒绝帧 0x34 (\(f.payload.count)B): [\(KoveYunmoProtocol.hex(f.payload))]")
+                                readerErr = KoveProtocolError.protocolFailure("Yunmo 仪表拒绝显示请求 (0x34)")
                             default:
-                                break
+                                logShapeOnce("cmd:\(f.command):\(f.payload.count)") {
+                                    String(format: "Yunmo 未识别指令 cmd=0x%02X len=%d [%@]", f.command, f.payload.count, KoveYunmoProtocol.hex(f.payload))
+                                }
                             }
                             readCond.broadcast()
                             let shouldStop = readerErr != nil
                             readCond.unlock()
+                            if notifyReady {
+                                self.onReadyForNextFrame?()
+                            }
                             if shouldStop { break }
                         }
                     } catch {
@@ -653,9 +902,11 @@ final class KoveYunmoConnection: KoveJpegTransportConnection, @unchecked Sendabl
 
                 try sock.writeAll(KoveYunmoProtocol.simple(0xB0, Data([1, 0, 1])))
                 for _ in 0..<3 {
+                    lock.lock(); let alreadyOk = confirmed; lock.unlock()
+                    if alreadyOk { break }
                     try sock.writeAll(KoveYunmoProtocol.simple(0xA0, Data([6])))
                     readCond.lock()
-                    let waitUntil = Date().addingTimeInterval(2)
+                    let waitUntil = Date().addingTimeInterval(2.0)
                     while isRunning() && !readerDone && readerErr == nil {
                         lock.lock(); let ok = confirmed; lock.unlock()
                         if ok { break }
@@ -663,35 +914,53 @@ final class KoveYunmoConnection: KoveJpegTransportConnection, @unchecked Sendabl
                     }
                     readCond.unlock()
                     lock.lock(); let ok = confirmed; lock.unlock()
-                    if ok { break }
+                    if ok || readerDone || readerErr != nil { break }
+                }
+
+                lock.lock(); var ok = confirmed; lock.unlock()
+                if !ok && !readerDone && readerErr == nil {
+                    onLog("Yunmo 未收到 A0{6}/0x33 确认，尝试镜像模式 B0{7}+A0{7}")
+                    try sock.writeAll(KoveYunmoProtocol.simple(0xB0, Data([7])))
+                    try sock.writeAll(KoveYunmoProtocol.simple(0xA0, Data([7])))
+                    readCond.lock()
+                    let mirrorUntil = Date().addingTimeInterval(2.0)
+                    while isRunning() && !readerDone && readerErr == nil {
+                        lock.lock(); let mirrorOk = confirmed; lock.unlock()
+                        if mirrorOk { break }
+                        if !readCond.wait(until: mirrorUntil) { break }
+                    }
+                    readCond.unlock()
+                    lock.lock(); ok = confirmed; lock.unlock()
                 }
 
                 readCond.lock()
-                let dimDeadline = Date().addingTimeInterval(3)
-                while isRunning() && !readerDone && readerErr == nil && reportedDim == nil {
-                    if !readCond.wait(until: dimDeadline) { break }
+                if reportedDim == nil && !readerDone && readerErr == nil {
+                    let dimDeadline = Date().addingTimeInterval(1.5)
+                    while isRunning() && !readerDone && readerErr == nil && reportedDim == nil {
+                        if !readCond.wait(until: dimDeadline) { break }
+                    }
                 }
                 let err = readerErr
+                let finalDim = reportedDim
                 readCond.unlock()
 
                 if let err { throw err }
-                lock.lock(); let ok = confirmed; lock.unlock()
-                guard ok, let dims = reportedDim else {
-                    throw KoveProtocolError.timeout("Yunmo 仪表未确认显示模式或分辨率")
-                }
-
+                let dims = finalDim ?? (640, 480)
                 lock.lock()
+                width = dims.0
+                height = dims.1
                 connected = true
                 lastAckUptime = ProcessInfo.processInfo.systemUptime
+                ok = confirmed
                 lock.unlock()
-                onLog("Yunmo 协商成功 \(dims.0)×\(dims.1) @ 10 FPS")
+                onLog("Yunmo 协商完成 \(dims.0)×\(dims.1) @ 最高 20 FPS (confirmed=\(ok), fallbackDim=\(finalDim == nil))")
                 onStatus("已连接 625X (\(dims.0)×\(dims.1))")
-                onConnected(dims.0, dims.1, 10, "凯越 625X (Yunmo)")
+                onConnected(dims.0, dims.1, 20, "凯越 625X (Yunmo)")
 
                 readCond.lock()
                 while isRunning() && !readerDone && readerErr == nil {
                     lock.lock()
-                    let stalled = sent >= 0 && sent > acked && (ProcessInfo.processInfo.systemUptime - lastAckUptime) > 8
+                    let stalled = !simpleNaviActive && sent >= 0 && sent > acked && (ProcessInfo.processInfo.systemUptime - lastAckUptime) > 8
                     lock.unlock()
                     if stalled {
                         readerErr = KoveProtocolError.timeout("Yunmo 图片确认超时")
@@ -710,6 +979,7 @@ final class KoveYunmoConnection: KoveJpegTransportConnection, @unchecked Sendabl
                 socket = nil
                 lock.unlock()
                 if isRunning() {
+                    onLog("Yunmo 会话中断/重试：\(error.localizedDescription)")
                     if wasConn {
                         onDisconnected(error.localizedDescription)
                     }
@@ -736,6 +1006,12 @@ final class KoveEryaConnection: KoveJpegTransportConnection, @unchecked Sendable
     private var lastReplyUptime = ProcessInfo.processInfo.systemUptime
     private var sentFrames: Int64 = 0
     private var sentBytes: Int64 = 0
+    private var readyHandler: (() -> Void)?
+
+    var onReadyForNextFrame: (() -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return readyHandler }
+        set { lock.lock(); readyHandler = newValue; lock.unlock() }
+    }
 
     var isConnected: Bool {
         lock.lock(); defer { lock.unlock() }
@@ -789,20 +1065,20 @@ final class KoveEryaConnection: KoveJpegTransportConnection, @unchecked Sendable
     }
 
     func sendJPEG(_ jpeg: Data) {
+        let sock: KoveTCPSocket
+        let elapsedMs: UInt32
+        lock.lock()
+        guard running, connected, permit, let v = videoSocket else {
+            lock.unlock()
+            return
+        }
+        permit = false
+        elapsedMs = UInt32(truncatingIfNeeded: UInt64(max(0, ProcessInfo.processInfo.systemUptime - beganUptime) * 1000))
+        sock = v
+        lock.unlock()
+
         sendQueue.async { [weak self] in
             guard let self else { return }
-            let sock: KoveTCPSocket
-            let elapsedMs: UInt32
-            self.lock.lock()
-            guard self.running, self.connected, self.permit, let v = self.videoSocket else {
-                self.lock.unlock()
-                return
-            }
-            self.permit = false
-            elapsedMs = UInt32(truncatingIfNeeded: UInt64(max(0, ProcessInfo.processInfo.systemUptime - self.beganUptime) * 1000))
-            sock = v
-            self.lock.unlock()
-
             do {
                 let packet = try KoveEryaProtocol.jpeg(jpeg, milliseconds: elapsedMs)
                 try sock.writeAll(packet)
@@ -917,6 +1193,7 @@ final class KoveEryaConnection: KoveJpegTransportConnection, @unchecked Sendable
                     do {
                         while self.isRunning() {
                             let reply = try KoveEryaProtocol.read { try v.readExact($0, timeoutSeconds: 15) }
+                            var notifyReady = false
                             cond.lock()
                             switch reply {
                             case .parameters(let p):
@@ -934,7 +1211,10 @@ final class KoveEryaConnection: KoveJpegTransportConnection, @unchecked Sendable
                                 let hasVer = json["ver"] != nil
                                 if hasAck || hasVer {
                                     self.lock.lock()
-                                    if hasAck { self.permit = true }
+                                    if hasAck {
+                                        self.permit = true
+                                        notifyReady = true
+                                    }
                                     self.lastReplyUptime = ProcessInfo.processInfo.systemUptime
                                     let sf = self.sentFrames
                                     let sb = self.sentBytes
@@ -945,6 +1225,9 @@ final class KoveEryaConnection: KoveJpegTransportConnection, @unchecked Sendable
                             cond.broadcast()
                             let shouldStop = readerErr != nil
                             cond.unlock()
+                            if notifyReady {
+                                self.onReadyForNextFrame?()
+                            }
                             if shouldStop { break }
                         }
                     } catch {
@@ -972,9 +1255,9 @@ final class KoveEryaConnection: KoveJpegTransportConnection, @unchecked Sendable
                         connected = true
                         lastReplyUptime = ProcessInfo.processInfo.systemUptime
                         lock.unlock()
-                        onLog("Erya 协商成功 \(ready.width)×\(ready.height) JPEG 420 @ 10 FPS")
+                        onLog("Erya 协商成功 \(ready.width)×\(ready.height) JPEG 420 @ 最高 15 FPS")
                         onStatus("已连接 Erya (\(ready.width)×\(ready.height))")
-                        onConnected(ready.width, ready.height, 10, "凯越官方仪表 (Erya)")
+                        onConnected(ready.width, ready.height, 15, "凯越官方仪表 (Erya)")
                         break
                     }
                 }
@@ -1067,19 +1350,30 @@ enum KoveEasyConnProtocol {
     static let cmdChannelControl: UInt32 = 0x10000
     static let cmdChannelData: UInt32 = 0x20000
     static let cmdClientInfo: UInt32 = 0x10010
+    static let cmdTimeQuery: UInt32 = 0x10450
     static let cmdQuerySpeed: UInt32 = 0x10690
+    static let cmdRunningLog: UInt32 = 0x10780
     static let cmdCheckSN: UInt32 = 0x103E0
     static let cmdCheckSNResult: UInt32 = 0x201C0
+    static let cmdDisplayPortrait: UInt32 = 0x20020
+    static let cmdDisplayLandscape: UInt32 = 0x20030
+    static let cmdDisplaySync: UInt32 = 0x20050
+    static let cmdAppState: UInt32 = 0x204C0
+    static let cmdMirrorControl: UInt32 = 0x20590
+    static let cmdMaskVisible: UInt32 = 0x205A0
     static let cmdHeartbeat: UInt32 = 0x70000000
     static let cmdProbe: UInt32 = 0x70000010
     static let cmdProbeAck: UInt32 = 0x70000011
+    static let cmdUnsupported: UInt32 = 0x80000010
 
     static let auxConfigCapture: UInt16 = 16
+    static let auxScreenEvent: UInt16 = 32
     static let auxGetVersion: UInt16 = 48
     static let auxMediaHeartbeat: UInt16 = 64
     static let auxConfigExtend: UInt16 = 96
     static let auxDataStart: UInt16 = 112
     static let auxDataNext: UInt16 = 114
+    static let auxUnsupported: UInt16 = 0x7F02
 
     struct ControlFrame: Equatable {
         let command: UInt32

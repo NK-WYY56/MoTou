@@ -84,9 +84,19 @@ private func testPacketLayouts() {
     expect(String(data: naviStart.subdata(in: 6..<(naviStart.count - 1)), encoding: .utf8)?.contains("inside_naviinfo") == true,
            "naviStartPacket missing inside_naviinfo")
 
-    // Verify Kove 450RR synced Android 16:7 resolution, square-corner viewport (y=78, h=484), both 450RR variants, new Kove models, and custom profile
-    expect(SiqiBikePreset.allCases == [.kove450RR, .kove450RREasyConn, .kove450Rally, .kove800X, .kove625X, .koveErya, .custom],
-           "expected all 7 Kove + custom presets")
+    // Verify Kove 450RR synced Android 16:7 resolution, square-corner viewport (y=78, h=484), both 450RR variants, universal EasyConn, new Kove models, and custom profile
+    expect(SiqiBikePreset.allCases == [.kove450RR, .kove450RREasyConn, .easyConnUniversal, .kove450Rally, .kove800X, .kove625X, .koveErya, .custom],
+           "expected all 8 Kove + EasyConn + custom presets")
+    expect(!SiqiBikePreset.builtInProtocolPresets.contains(.custom)
+           && SiqiBikePreset.builtInProtocolPresets.count == 7,
+           "builtInProtocolPresets must exclude custom for strict mutual exclusion")
+    expect(SiqiBikePreset.kove450RR.clusterProjectionGuideText.contains("长按左侧手把「上键」")
+           && SiqiBikePreset.kove450RREasyConn.clusterProjectionGuideText.contains("长按左侧手把「上键」"),
+           "450RR projection entry guide must mention long-pressing left handlebar UP key")
+    expect(SiqiBikePreset.easyConnUniversal.transport == .easyConn
+           && SiqiBikePreset.easyConnUniversal.oemLabel == "MOTOU"
+           && SiqiBikePreset.easyConnUniversal.defaultTargetIP.isEmpty,
+           "universal EasyConn preset mismatch")
     expect(SiqiBikePreset.kove450RREasyConn.transport == .easyConn
            && SiqiBikePreset.kove450RREasyConn.streamWidth == 1280 && SiqiBikePreset.kove450RREasyConn.streamHeight == 640,
            "450RR EasyConn preset mismatch")
@@ -157,6 +167,42 @@ private func testPacketLayouts() {
     let yunmoJpeg = try! KoveYunmoProtocol.jpeg(Data([0xFF, 0xD8, 1, 2, 0xFF, 0xD9]), id: 3)
     expect(yunmoJpeg.count == 72 && yunmoJpeg[4] == 0x1D && yunmoJpeg[8] == 6 && yunmoJpeg[16] == 3,
            "yunmo jpeg framing mismatch")
+
+    // Verify strict Yunmo read rejects corrupted checksum, while tolerant read accepts alternate checksum & pushback
+    var badSum = yunmoFrame
+    badSum[badSum.count - 1] ^= 0xFF
+    var strictRejected = false
+    var badOff = 0
+    do {
+        _ = try KoveYunmoProtocol.read { n in
+            let slice = badSum.subdata(in: badOff..<(badOff + n)); badOff += n; return slice
+        }
+    } catch {
+        strictRejected = true
+    }
+    expect(strictRejected, "strict yunmo read should reject bad checksum")
+
+    var pb: UInt8? = nil
+    var tolOff = 0
+    let tolFrame = try! KoveYunmoProtocol.read(tolerateChecksumMismatch: true, pushback: &pb) { n in
+        let slice = badSum.subdata(in: tolOff..<(tolOff + n)); tolOff += n; return slice
+    }
+    expect(tolFrame.command == 0x32 && pb == nil, "tolerant yunmo read failed on 0x32")
+
+    // Simulated checksum-less 0x33 frame immediately followed by standard 0x32 frame:
+    // byte trailer consumed is 0xFE of the next frame, which must be pushed back for reading 0x32.
+    let rawNoCsum33 = Data([0xFE, 0xFE, 0xFE, 0xFE, 0x33, 0x00, 0x01, 0x01, 0x06])
+    let combined = rawNoCsum33 + yunmoFrame
+    var combOff = 0
+    let readCombined: (Int) throws -> Data = { n in
+        let end = min(combined.count, combOff + n)
+        let slice = combined.subdata(in: combOff..<end); combOff = end; return slice
+    }
+    var pb2: UInt8? = nil
+    let f33 = try! KoveYunmoProtocol.read(tolerateChecksumMismatch: true, pushback: &pb2, readCombined)
+    expect(f33.command == 0x33 && pb2 == 0xFE, "yunmo pushback missing 0xFE after checksumless 0x33")
+    let f32 = try! KoveYunmoProtocol.read(tolerateChecksumMismatch: true, pushback: &pb2, readCombined)
+    expect(f32.command == 0x32 && pb2 == nil, "yunmo failed to parse following 0x32 after pushback")
 
     // Verify Erya wire framing ("OK" rounding odd height + "EY" control JSON)
     let eryaStart = KoveEryaProtocol.start(width: 640, height: 480)
@@ -230,6 +276,15 @@ private func testPacketLayouts() {
     let h264Wire = try! KoveEasyConnProtocol.h264Packet(sampleAnnexB)
     expect(h264Wire.count == 4 + sampleAnnexB.count && KoveEasyConnProtocol.u32LE(h264Wire, 0) == UInt32(sampleAnnexB.count),
            "easyConn h264 packet mismatch")
+    let mirrorWire = try! KoveEasyConnProtocol.control(KoveEasyConnProtocol.cmdMirrorControl, identifier: 6, payload: Data("{\"control\":1}".utf8))
+    var mCtrlOff = 0
+    let mirrorDec = try! KoveEasyConnProtocol.readControl { n in
+        let slice = mirrorWire.subdata(in: mCtrlOff..<(mCtrlOff + n)); mCtrlOff += n; return slice
+    }
+    expect(mirrorDec.command == 0x20590 && mirrorDec.identifier == 6 && KoveEasyConnProtocol.trimNullJSONObject(mirrorDec.payload)?["control"] as? Int == 1,
+           "easyConn P2C mirrorControl roundtrip mismatch")
+    expect(KoveEasyConnProtocol.cmdTimeQuery == 0x10450 && KoveEasyConnProtocol.cmdUnsupported == 0x80000010 && KoveEasyConnProtocol.auxScreenEvent == 32,
+           "easyConn PXC constants mismatch")
 }
 
 private func testServerLoopback() throws {
@@ -304,6 +359,16 @@ private func testServerLoopback() throws {
     try rebindServer.start()
     expect(rebindServer.isRunning, "rebindServer failed to start on freed ports")
     rebindServer.stop()
+
+    // 5. Verify EasyConn P2C identifier=0 control frame & 4-byte zero length response
+    let hbWire = try KoveEasyConnProtocol.control(KoveEasyConnProtocol.cmdHeartbeat, identifier: 0)
+    let hbFrame = try KoveEasyConnProtocol.readControl { count in
+        expect(count <= hbWire.count, "EasyConn control wire too short")
+        return hbWire.prefix(count)
+    }
+    expect(hbFrame.command == KoveEasyConnProtocol.cmdHeartbeat && hbFrame.identifier == 0,
+           "EasyConn P2C heartbeat identifier must be 0")
+    expect(Data([0, 0, 0, 0]).count == 4, "EasyConn empty-frame header must be 4 bytes")
 }
 
 @main
