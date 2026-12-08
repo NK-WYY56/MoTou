@@ -3,6 +3,7 @@ package com.carplay.siqirelay.carplay;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
+import android.graphics.Matrix;
 import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
@@ -19,6 +20,7 @@ import android.view.Surface;
 
 import com.carplay.siqirelay.kove.KoveClusterServer;
 import com.carplay.siqirelay.kove.KoveEasyConnServer;
+import com.carplay.siqirelay.kove.KoveEryaClient;
 import com.carplay.siqirelay.kove.KoveJpegClusterClient;
 
 import java.io.ByteArrayOutputStream;
@@ -27,9 +29,13 @@ import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Zero-root Android Phone Screen Mirroring streamer powered by MediaProjection + VirtualDisplay.
- * Supports both ThinkerRide H.264 clusters (450RR/Rally/800X/custom) and JPEG clusters (625X/Erya).
+ * Supports ThinkerRide H.264, EasyConn H.264, Kove Erya (dynamic H.264 & JPEG 420/422), and Yunmo JPEG.
  */
-public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControlCallback, KoveJpegClusterClient.Listener, KoveEasyConnServer.Listener {
+public class PhoneScreenMirrorStreamer implements
+        KoveClusterServer.VideoControlCallback,
+        KoveJpegClusterClient.Listener,
+        KoveEasyConnServer.Listener,
+        KoveEryaClient.Listener {
     private static final String TAG = "PhoneMirrorStreamer";
     private static final int MIRROR_DPI = 240;
 
@@ -41,6 +47,7 @@ public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControl
     private final KoveClusterServer clusterServer;
     private final KoveJpegClusterClient jpegClusterClient;
     private final KoveEasyConnServer easyConnServer;
+    private final KoveEryaClient eryaClient;
     private final CarPlayVirtualPipeline mirrorPipeline;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
@@ -51,11 +58,14 @@ public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControl
     private int activeWidth = CarPlayVirtualPipeline.WIDTH;
     private int activeHeight = CarPlayVirtualPipeline.HEIGHT;
     private int activeFps = CarPlayVirtualPipeline.FPS;
+    private int activeRotationDegrees = 0;
     private boolean activeJpegMode = false;
+    private int activeTransport = DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE;
 
     private MediaProjection mediaProjection;
     private MediaProjection.Callback projectionCallback;
     private VirtualDisplay virtualDisplay;
+    private MirrorSurfaceRotator surfaceRotator;
     private ImageReader jpegImageReader;
     private HandlerThread jpegEncoderThread;
     private Handler jpegEncoderHandler;
@@ -66,12 +76,14 @@ public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControl
             Context context,
             KoveClusterServer clusterServer,
             KoveJpegClusterClient jpegClusterClient,
-            KoveEasyConnServer easyConnServer
+            KoveEasyConnServer easyConnServer,
+            KoveEryaClient eryaClient
     ) {
         this.context = context.getApplicationContext();
         this.clusterServer = clusterServer;
         this.jpegClusterClient = jpegClusterClient;
         this.easyConnServer = easyConnServer;
+        this.eryaClient = eryaClient;
         this.mirrorPipeline = new CarPlayVirtualPipeline(clusterServer);
     }
 
@@ -122,15 +134,10 @@ public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControl
             };
             mp.registerCallback(projectionCallback, mainHandler);
 
-            if (clusterServer != null) {
-                clusterServer.setVideoControlCallback(this);
-            }
-            if (jpegClusterClient != null) {
-                jpegClusterClient.addListener(this);
-            }
-            if (easyConnServer != null) {
-                easyConnServer.addListener(this);
-            }
+            if (clusterServer != null) clusterServer.setVideoControlCallback(this);
+            if (jpegClusterClient != null) jpegClusterClient.addListener(this);
+            if (easyConnServer != null) easyConnServer.addListener(this);
+            if (eryaClient != null) eryaClient.addListener(this);
 
             mirroring = true;
             buildVirtualDisplayLocked();
@@ -141,27 +148,37 @@ public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControl
         }
     }
 
+    public synchronized void updateRotationIfRunning() {
+        updateResolutionIfRunning();
+    }
+
     public synchronized void updateResolutionIfRunning() {
         if (!mirroring || mediaProjection == null) return;
         DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(context);
         boolean lockCustom = DiPlayConfigOptimizer.isCustomResolutionEnabled(context);
-        boolean wantJpeg = preset.transport == DiPlayConfigOptimizer.TRANSPORT_YUNMO
-                || preset.transport == DiPlayConfigOptimizer.TRANSPORT_ERYA;
+        boolean wantYunmo = preset.transport == DiPlayConfigOptimizer.TRANSPORT_YUNMO && jpegClusterClient != null;
+        boolean wantErya = preset.transport == DiPlayConfigOptimizer.TRANSPORT_ERYA && eryaClient != null;
         boolean wantEasyConn = preset.transport == DiPlayConfigOptimizer.TRANSPORT_EASYCONN && easyConnServer != null;
-        int w = lockCustom
-                ? preset.streamWidth
-                : (wantJpeg && jpegClusterClient != null && jpegClusterClient.getNegotiatedWidth() > 0
-                ? jpegClusterClient.getNegotiatedWidth()
-                : (wantEasyConn && easyConnServer.getNegotiatedWidth() > 0 ? easyConnServer.getNegotiatedWidth() : preset.streamWidth));
-        int h = lockCustom
-                ? preset.streamHeight
-                : (wantJpeg && jpegClusterClient != null && jpegClusterClient.getNegotiatedHeight() > 0
-                ? jpegClusterClient.getNegotiatedHeight()
-                : (wantEasyConn && easyConnServer.getNegotiatedHeight() > 0 ? easyConnServer.getNegotiatedHeight() : preset.streamHeight));
-        int fps = wantEasyConn && easyConnServer.getTargetFps() > 0
+        boolean wantJpeg = wantYunmo || (wantErya && eryaClient.isJpegMode());
+
+        int w = lockCustom ? preset.streamWidth
+                : (wantErya && eryaClient.getNegotiatedWidth() > 0 ? eryaClient.getNegotiatedWidth()
+                : (wantYunmo && jpegClusterClient.getNegotiatedWidth() > 0 ? jpegClusterClient.getNegotiatedWidth()
+                : (wantEasyConn && easyConnServer.getNegotiatedWidth() > 0 ? easyConnServer.getNegotiatedWidth()
+                : preset.streamWidth)));
+        int h = lockCustom ? preset.streamHeight
+                : (wantErya && eryaClient.getNegotiatedHeight() > 0 ? eryaClient.getNegotiatedHeight()
+                : (wantYunmo && jpegClusterClient.getNegotiatedHeight() > 0 ? jpegClusterClient.getNegotiatedHeight()
+                : (wantEasyConn && easyConnServer.getNegotiatedHeight() > 0 ? easyConnServer.getNegotiatedHeight()
+                : preset.streamHeight)));
+        int fps = wantErya && eryaClient.getTargetFps() > 0 ? eryaClient.getTargetFps()
+                : (wantEasyConn && easyConnServer.getTargetFps() > 0
                 ? Math.max(15, Math.min(30, easyConnServer.getTargetFps()))
-                : preset.targetFps;
-        if (w == activeWidth && h == activeHeight && fps == activeFps && wantJpeg == activeJpegMode) {
+                : preset.targetFps);
+        int rotDegrees = DiPlayConfigOptimizer.getMirrorRotationDegrees(DiPlayConfigOptimizer.getMirrorRotationMode(context));
+        if (w == activeWidth && h == activeHeight && fps == activeFps
+                && wantJpeg == activeJpegMode && preset.transport == activeTransport
+                && rotDegrees == activeRotationDegrees) {
             return;
         }
         mainHandler.post(() -> {
@@ -177,18 +194,32 @@ public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControl
     }
 
     private void buildVirtualDisplayLocked() throws Exception {
-        teardownDisplayOnlyLocked();
+        if (virtualDisplay != null) {
+            try { virtualDisplay.setSurface(null); } catch (Exception ignored) {}
+        }
+        teardownOutputSurfacesOnlyLocked();
 
         DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(context);
         boolean lockCustom = DiPlayConfigOptimizer.isCustomResolutionEnabled(context);
-        boolean useJpeg = (preset.transport == DiPlayConfigOptimizer.TRANSPORT_YUNMO
-                || preset.transport == DiPlayConfigOptimizer.TRANSPORT_ERYA) && jpegClusterClient != null;
+        boolean useYunmo = preset.transport == DiPlayConfigOptimizer.TRANSPORT_YUNMO && jpegClusterClient != null;
+        boolean useErya = preset.transport == DiPlayConfigOptimizer.TRANSPORT_ERYA && eryaClient != null;
         boolean useEasyConn = preset.transport == DiPlayConfigOptimizer.TRANSPORT_EASYCONN && easyConnServer != null;
+        boolean useEryaJpeg = useErya && eryaClient.isJpegMode();
+        boolean useJpeg = useYunmo || useEryaJpeg;
+
+        int rotMode = DiPlayConfigOptimizer.getMirrorRotationMode(context);
+        int rotDegrees = DiPlayConfigOptimizer.getMirrorRotationDegrees(rotMode);
+        activeTransport = preset.transport;
         activeJpegMode = useJpeg;
+        activeRotationDegrees = rotDegrees;
+
         if (lockCustom) {
             activeWidth = preset.streamWidth;
             activeHeight = preset.streamHeight;
-        } else if (useJpeg && jpegClusterClient.getNegotiatedWidth() > 0 && jpegClusterClient.getNegotiatedHeight() > 0) {
+        } else if (useErya && eryaClient.getNegotiatedWidth() > 0 && eryaClient.getNegotiatedHeight() > 0) {
+            activeWidth = eryaClient.getNegotiatedWidth();
+            activeHeight = eryaClient.getNegotiatedHeight();
+        } else if (useYunmo && jpegClusterClient.getNegotiatedWidth() > 0 && jpegClusterClient.getNegotiatedHeight() > 0) {
             activeWidth = jpegClusterClient.getNegotiatedWidth();
             activeHeight = jpegClusterClient.getNegotiatedHeight();
         } else if (useEasyConn && easyConnServer.getNegotiatedWidth() > 0 && easyConnServer.getNegotiatedHeight() > 0) {
@@ -202,39 +233,80 @@ public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControl
             clusterServer.setVideoOutputSize(activeWidth, activeHeight);
         }
 
-        Surface surface;
+        boolean swapCaptureDims = (rotDegrees == 90 || rotDegrees == 270);
+        int captureWidth = swapCaptureDims ? activeHeight : activeWidth;
+        int captureHeight = swapCaptureDims ? activeWidth : activeHeight;
+
+        Surface captureSurface;
         if (useJpeg) {
             mirrorPipeline.setCustomSink(null);
-            int fps = jpegClusterClient.getTargetFps() > 0 ? jpegClusterClient.getTargetFps() : preset.targetFps;
+            int fps = useYunmo
+                    ? (jpegClusterClient.getTargetFps() > 0 ? jpegClusterClient.getTargetFps() : 15)
+                    : (eryaClient.getTargetFps() > 0 ? eryaClient.getTargetFps() : 15);
             activeFps = fps;
-            surface = startJpegCaptureSurface(activeWidth, activeHeight, fps);
-        } else if (useEasyConn) {
-            mirrorPipeline.setCustomSink(easyConnServer::enqueueH264Frame);
-            int ecFps = Math.max(15, Math.min(30, easyConnServer.getTargetFps() > 0 ? easyConnServer.getTargetFps() : 25));
-            activeFps = ecFps;
-            int ecBitrate = KoveEasyConnServer.recommendedBitrate(activeWidth, activeHeight, ecFps);
-            surface = mirrorPipeline.start(activeWidth, activeHeight, ecFps, ecBitrate, true);
+            captureSurface = startJpegCaptureSurface(captureWidth, captureHeight, rotDegrees, fps, useYunmo);
         } else {
-            mirrorPipeline.setCustomSink(null);
-            activeFps = CarPlayVirtualPipeline.FPS;
-            surface = mirrorPipeline.start(activeWidth, activeHeight);
+            Surface encoderSurface;
+            if (useErya) {
+                mirrorPipeline.setCustomSink(eryaClient::enqueueH264Frame);
+                int eFps = eryaClient.getTargetFps() > 0 ? eryaClient.getTargetFps() : 30;
+                activeFps = eFps;
+                int eBps = eryaClient.getH264BitrateBps() > 0 ? eryaClient.getH264BitrateBps() : 2_000_000;
+                encoderSurface = mirrorPipeline.start(activeWidth, activeHeight, eFps, eBps, eryaClient.isPreferVbr(), 2);
+            } else if (useEasyConn) {
+                mirrorPipeline.setCustomSink(easyConnServer::enqueueH264Frame);
+                int ecFps = Math.max(15, Math.min(30, easyConnServer.getTargetFps() > 0 ? easyConnServer.getTargetFps() : 25));
+                activeFps = ecFps;
+                int ecBitrate = KoveEasyConnServer.recommendedBitrate(activeWidth, activeHeight, ecFps);
+                encoderSurface = mirrorPipeline.start(activeWidth, activeHeight, ecFps, ecBitrate, true, 1);
+            } else {
+                mirrorPipeline.setCustomSink(null);
+                activeFps = CarPlayVirtualPipeline.FPS;
+                encoderSurface = mirrorPipeline.start(activeWidth, activeHeight);
+            }
+            if (rotDegrees != 0) {
+                try {
+                    surfaceRotator = new MirrorSurfaceRotator(
+                            encoderSurface,
+                            captureWidth,
+                            captureHeight,
+                            activeWidth,
+                            activeHeight,
+                            rotDegrees
+                    );
+                    captureSurface = surfaceRotator.getInputSurface();
+                } catch (Throwable glErr) {
+                    Log.w(TAG, "GLES rotator unavailable, falling back to 0deg direct surface: " + glErr.getMessage());
+                    captureWidth = activeWidth;
+                    captureHeight = activeHeight;
+                    activeRotationDegrees = 0;
+                    captureSurface = encoderSurface;
+                }
+            } else {
+                captureSurface = encoderSurface;
+            }
         }
 
-        virtualDisplay = mediaProjection.createVirtualDisplay(
-                "MoTouPhoneMirror",
-                activeWidth,
-                activeHeight,
-                MIRROR_DPI,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                surface,
-                null,
-                mainHandler
-        );
-        updateState(true, "手机整屏镜像运行中 (" + activeWidth + "×" + activeHeight + (useJpeg ? " JPEG" : " H.264") + ")");
-        Log.i(TAG, "Phone mirror VirtualDisplay active " + activeWidth + "x" + activeHeight + " jpeg=" + useJpeg);
+        if (virtualDisplay != null) {
+            virtualDisplay.resize(captureWidth, captureHeight, MIRROR_DPI);
+            virtualDisplay.setSurface(captureSurface);
+        } else {
+            virtualDisplay = mediaProjection.createVirtualDisplay(
+                    "MoTouPhoneMirror",
+                    captureWidth,
+                    captureHeight,
+                    MIRROR_DPI,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    captureSurface,
+                    null,
+                    mainHandler
+            );
+        }
+        String rotSuffix = activeRotationDegrees == 0 ? "" : (" · " + DiPlayConfigOptimizer.getMirrorRotationLabel(rotMode));
+        updateState(true, "手机整屏镜像运行中 (" + activeWidth + "×" + activeHeight + (useJpeg ? " JPEG" : " H.264") + rotSuffix + ")");
     }
 
-    private Surface startJpegCaptureSurface(int width, int height, int fps) {
+    private Surface startJpegCaptureSurface(int width, int height, int rotationDegrees, int fps, boolean yunmo) {
         stopJpegCaptureSurface();
         jpegEncoderThread = new HandlerThread("MoTouMirrorJpeg");
         jpegEncoderThread.start();
@@ -243,20 +315,23 @@ public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControl
         final long minIntervalMs = Math.max(33L, 1000L / Math.max(1, fps));
         final ByteArrayOutputStream baos = new ByteArrayOutputStream(48 * 1024);
         final int[] adaptiveQuality = new int[]{55};
+        final Matrix rotMatrix = rotationDegrees != 0 ? new Matrix() : null;
+        if (rotMatrix != null) {
+            rotMatrix.postRotate(rotationDegrees);
+        }
 
         jpegImageReader.setOnImageAvailableListener(reader -> {
             Image image = null;
             try {
                 image = reader.acquireLatestImage();
                 if (image == null) return;
-                KoveJpegClusterClient client = jpegClusterClient;
-                if (client == null || !client.isConnected() || !client.canSendNextFrame()) {
-                    return;
+                if (yunmo) {
+                    if (jpegClusterClient == null || !jpegClusterClient.isConnected() || !jpegClusterClient.canSendNextFrame()) return;
+                } else {
+                    if (eryaClient == null || !eryaClient.isConnected() || !eryaClient.canSendNextJpeg()) return;
                 }
                 long now = SystemClock.elapsedRealtime();
-                if (now - lastJpegEncodedMs < minIntervalMs) {
-                    return;
-                }
+                if (now - lastJpegEncodedMs < minIntervalMs) return;
                 lastJpegEncodedMs = now;
 
                 Image.Plane[] planes = image.getPlanes();
@@ -277,30 +352,38 @@ public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControl
                 buffer.rewind();
                 rawBmp.copyPixelsFromBuffer(buffer);
 
-                Bitmap cropped = (bmpW != width)
-                        ? Bitmap.createBitmap(rawBmp, 0, 0, width, height)
-                        : rawBmp;
-                boolean yunmo = client.isYunmoTransport();
+                Bitmap prepared;
+                if (rotMatrix != null) {
+                    prepared = Bitmap.createBitmap(rawBmp, 0, 0, width, height, rotMatrix, true);
+                } else if (bmpW != width) {
+                    prepared = Bitmap.createBitmap(rawBmp, 0, 0, width, height);
+                } else {
+                    prepared = rawBmp;
+                }
                 int softBudget = yunmo ? 36 * 1024 : 48 * 1024;
                 int hardCeiling = yunmo ? 50 * 1024 : 68 * 1024;
                 int minQ = yunmo ? 38 : 42;
                 int maxQ = 65;
 
                 baos.reset();
-                cropped.compress(Bitmap.CompressFormat.JPEG, adaptiveQuality[0], baos);
+                prepared.compress(Bitmap.CompressFormat.JPEG, adaptiveQuality[0], baos);
                 if (baos.size() > hardCeiling && adaptiveQuality[0] > minQ) {
                     adaptiveQuality[0] = minQ;
                     baos.reset();
-                    cropped.compress(Bitmap.CompressFormat.JPEG, adaptiveQuality[0], baos);
+                    prepared.compress(Bitmap.CompressFormat.JPEG, adaptiveQuality[0], baos);
                 } else if (baos.size() > softBudget) {
                     adaptiveQuality[0] = Math.max(minQ, adaptiveQuality[0] - 5);
                 } else if (baos.size() < 20 * 1024) {
                     adaptiveQuality[0] = Math.min(maxQ, adaptiveQuality[0] + 2);
                 }
-                if (cropped != rawBmp) {
-                    cropped.recycle();
+                if (prepared != rawBmp) prepared.recycle();
+
+                byte[] jpeg = baos.toByteArray();
+                if (yunmo) {
+                    if (jpegClusterClient != null) jpegClusterClient.sendJpegFrame(jpeg);
+                } else {
+                    if (eryaClient != null) eryaClient.sendJpegFrame(jpeg);
                 }
-                client.sendJpegFrame(baos.toByteArray());
             } catch (Throwable t) {
                 Log.w(TAG, "Mirror JPEG encode notice: " + t.getMessage());
             } finally {
@@ -329,13 +412,22 @@ public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControl
         }
     }
 
-    private void teardownDisplayOnlyLocked() {
-        if (virtualDisplay != null) {
-            try { virtualDisplay.release(); } catch (Exception ignored) {}
-            virtualDisplay = null;
+    private void teardownOutputSurfacesOnlyLocked() {
+        if (surfaceRotator != null) {
+            try { surfaceRotator.release(); } catch (Exception ignored) {}
+            surfaceRotator = null;
         }
         stopJpegCaptureSurface();
         mirrorPipeline.stop();
+    }
+
+    private void teardownDisplayOnlyLocked() {
+        if (virtualDisplay != null) {
+            try { virtualDisplay.setSurface(null); } catch (Exception ignored) {}
+            try { virtualDisplay.release(); } catch (Exception ignored) {}
+            virtualDisplay = null;
+        }
+        teardownOutputSurfacesOnlyLocked();
     }
 
     private void stopFromCallback() {
@@ -350,25 +442,16 @@ public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControl
     public synchronized void stop() {
         stopping = true;
         mirroring = false;
-        if (clusterServer != null) {
-            clusterServer.setVideoControlCallback(null);
-        }
-        if (jpegClusterClient != null) {
-            jpegClusterClient.removeListener(this);
-        }
-        if (easyConnServer != null) {
-            easyConnServer.removeListener(this);
-        }
+        if (clusterServer != null) clusterServer.setVideoControlCallback(null);
+        if (jpegClusterClient != null) jpegClusterClient.removeListener(this);
+        if (easyConnServer != null) easyConnServer.removeListener(this);
+        if (eryaClient != null) eryaClient.removeListener(this);
         teardownDisplayOnlyLocked();
         if (mediaProjection != null) {
             try {
-                if (projectionCallback != null) {
-                    mediaProjection.unregisterCallback(projectionCallback);
-                }
+                if (projectionCallback != null) mediaProjection.unregisterCallback(projectionCallback);
             } catch (Exception ignored) {}
-            try {
-                mediaProjection.stop();
-            } catch (Exception ignored) {}
+            try { mediaProjection.stop(); } catch (Exception ignored) {}
             mediaProjection = null;
             projectionCallback = null;
         }
@@ -419,6 +502,23 @@ public class PhoneScreenMirrorStreamer implements KoveClusterServer.VideoControl
 
     @Override
     public void onEasyConnStatus(String status) {}
+
+    @Override
+    public void onEryaConnected(int width, int height, int fps, int bitrateBps, boolean isH264, boolean preferVbr, String label) {
+        updateResolutionIfRunning();
+        mirrorPipeline.requestKeyframe();
+    }
+
+    @Override
+    public void onEryaDisconnected(String reason) {}
+
+    @Override
+    public void onEryaStatusChanged(String status) {}
+
+    @Override
+    public void onEryaNeedKeyframe() {
+        mirrorPipeline.requestKeyframe();
+    }
 
     private void updateState(boolean active, String msg) {
         this.mirroring = active;

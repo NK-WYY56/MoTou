@@ -118,7 +118,7 @@ public class KoveJpegClusterClient {
     }
 
     public synchronized void start(DiPlayConfigOptimizer.BikePresetSpec spec) {
-        if (spec == null || spec.transport == DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE) return;
+        if (spec == null || spec.transport != DiPlayConfigOptimizer.TRANSPORT_YUNMO) return;
         stop();
         this.activeSpec = spec;
         this.negotiatedWidth = spec.streamWidth;
@@ -225,8 +225,6 @@ public class KoveJpegClusterClient {
             try {
                 if (spec.transport == DiPlayConfigOptimizer.TRANSPORT_YUNMO) {
                     runYunmoSession(targetIp, spec);
-                } else if (spec.transport == DiPlayConfigOptimizer.TRANSPORT_ERYA) {
-                    runEryaSession(targetIp, spec);
                 }
             } catch (InterruptedException e) {
                 break;
@@ -255,8 +253,7 @@ public class KoveJpegClusterClient {
 
     private void runYunmoSession(String targetIp, DiPlayConfigOptimizer.BikePresetSpec spec) throws Exception {
         updateStatus("正在连接 " + spec.title + " (" + targetIp + ":" + KoveYunmoProtocol.YUNMO_PORT + ")...");
-        Socket sock = new Socket();
-        sock.connect(new InetSocketAddress(targetIp, KoveYunmoProtocol.YUNMO_PORT), 3000);
+        Socket sock = KoveWifiNetworkBinder.openClusterSocket(context, targetIp, KoveYunmoProtocol.YUNMO_PORT, 3000);
         sock.setTcpNoDelay(true);
         primarySocket = sock;
         primaryOut = sock.getOutputStream();
@@ -366,13 +363,11 @@ public class KoveJpegClusterClient {
         int videoPort = DiPlayConfigOptimizer.getEryaVideoPort(context);
         updateStatus("正在连接 " + spec.title + " (" + targetIp + ":" + videoPort + "/" + ctrlPort + ")...");
 
-        Socket cSock = new Socket();
-        cSock.connect(new InetSocketAddress(targetIp, ctrlPort), 3000);
+        Socket cSock = KoveWifiNetworkBinder.openClusterSocket(context, targetIp, ctrlPort, 3000);
         cSock.setTcpNoDelay(true);
         controlSocket = cSock;
 
-        Socket vSock = new Socket();
-        vSock.connect(new InetSocketAddress(targetIp, videoPort), 3000);
+        Socket vSock = KoveWifiNetworkBinder.openClusterSocket(context, targetIp, videoPort, 3000);
         vSock.setTcpNoDelay(true);
         primarySocket = vSock;
         primaryOut = vSock.getOutputStream();
@@ -464,16 +459,10 @@ public class KoveJpegClusterClient {
         if (spec.defaultTargetIp != null && !spec.defaultTargetIp.isEmpty()) {
             return spec.defaultTargetIp;
         }
-        try {
-            WifiManager wm = (WifiManager) context.getSystemService(Context.WIFI_SERVICE);
-            if (wm != null) {
-                DhcpInfo dhcp = wm.getDhcpInfo();
-                if (dhcp != null && dhcp.gateway != 0) {
-                    int g = dhcp.gateway;
-                    return (g & 0xFF) + "." + ((g >> 8) & 0xFF) + "." + ((g >> 16) & 0xFF) + "." + ((g >> 24) & 0xFF);
-                }
-            }
-        } catch (Exception ignored) {}
+        java.util.List<String> gws = KoveWifiNetworkBinder.discoverCandidateGateways(context);
+        if (!gws.isEmpty()) {
+            return gws.get(0);
+        }
         return "192.168.4.1";
     }
 

@@ -103,6 +103,9 @@ public class KoveEasyConnServer {
     private volatile long sentBytes = 0L;
     private volatile long congestionResets = 0L;
     private volatile String statusText = "等待连接 450RR（亿联仪表）";
+    private volatile String activePackageName = DEFAULT_PACKAGE;
+    private volatile String hintedDashIp = "";
+    private final Object retryWakeLock = new Object();
     private volatile Socket videoClient;
     private volatile Socket primaryControlClient;
     private volatile Socket reverseControlClient;
@@ -158,6 +161,28 @@ public class KoveEasyConnServer {
 
     public String getStatusText() {
         return statusText;
+    }
+
+    /** Supplies an exact dash IPv4 learned from EC-BTP BLE (0x53), WifiNetworkSpecifier, or P2P GO. */
+    public void hintDashIp(String ip) {
+        if (ip == null) return;
+        String clean = ip.trim();
+        if (clean.isEmpty() || !KoveEcBtpProtocol.isValidIpv4(clean)) return;
+        this.hintedDashIp = clean;
+        MoTouDiagnosticLogger.log("EASYCONN", "收到仪表 IP 提示: " + clean + "，立即触发探测");
+        notifyNetworkChanged();
+    }
+
+    public void notifyNetworkChanged() {
+        synchronized (retryWakeLock) {
+            retryWakeLock.notifyAll();
+        }
+    }
+
+    private void sleepInterruptibly(long ms) throws InterruptedException {
+        synchronized (retryWakeLock) {
+            retryWakeLock.wait(ms);
+        }
     }
 
     public void forceKeyframe() {
@@ -284,17 +309,39 @@ public class KoveEasyConnServer {
                     overrideIp = "";
                 }
 
-                DiscoveredEndpoint endpoint = discoverEndpoint(overrideIp);
+                List<DiscoveredEndpoint> candidates = discoverEndpoints(overrideIp);
                 if (!running.get()) break;
-                if (endpoint == null || endpoint.address.isEmpty()) {
-                    updateStatus("等待连入 450RR（亿联仪表）Wi-Fi 热点...");
-                    Thread.sleep(2000);
+                if (candidates.isEmpty()) {
+                    String ifaceInfo = KoveWifiNetworkBinder.listLocalWifiInterfacesSummary(context);
+                    MoTouDiagnosticLogger.log("EASYCONN", "未发现亿联仪表候选 IP (" + ifaceInfo + ")");
+                    updateStatus("等待连入 450RR（亿联仪表）Wi-Fi 热点（可点蓝牙唤醒自动连接）...");
+                    sleepInterruptibly(2000);
                     continue;
                 }
 
                 startTcpServers();
-                updateStatus("正在探测 450RR 亿联仪表 " + endpoint.address + ":" + endpoint.probePort + "...");
-                probeCluster(endpoint);
+                DiscoveredEndpoint matched = null;
+                IOException lastProbeErr = null;
+                for (DiscoveredEndpoint ep : candidates) {
+                    if (!running.get()) break;
+                    activePackageName = (ep.packageName != null && !ep.packageName.isEmpty())
+                            ? ep.packageName : DEFAULT_PACKAGE;
+                    updateStatus("正在探测 450RR 亿联仪表 " + ep.address + ":" + ep.probePort + "...");
+                    MoTouDiagnosticLogger.log("EASYCONN", "尝试探测 " + ep.address + ":" + ep.probePort
+                            + " pkg=" + activePackageName + " (" + KoveWifiNetworkBinder.listLocalWifiInterfacesSummary(context) + ")");
+                    try {
+                        probeCluster(ep);
+                        matched = ep;
+                        break;
+                    } catch (IOException ioe) {
+                        lastProbeErr = ioe;
+                        MoTouDiagnosticLogger.log("EASYCONN", "探测 " + ep.address + ":" + ep.probePort + " 失败: " + ioe.getMessage());
+                    }
+                }
+                if (!running.get()) break;
+                if (matched == null) {
+                    throw lastProbeErr != null ? lastProbeErr : new IOException("探测 10930 失败");
+                }
 
                 long deadline = System.currentTimeMillis() + 20_000L;
                 while (running.get() && (!mediaStarted || videoClient == null) && System.currentTimeMillis() < deadline) {
@@ -330,13 +377,14 @@ public class KoveEasyConnServer {
                 if (running.get()) {
                     String err = t.getMessage() != null ? t.getMessage() : "连接中断";
                     Log.w(TAG, "EasyConn loop notice: " + err);
+                    MoTouDiagnosticLogger.log("EASYCONN", "会话异常: " + err);
                     if (wasConn) {
                         for (Listener l : listeners) {
                             mainHandler.post(() -> l.onEasyConnDisconnected(err));
                         }
                     }
                     updateStatus("等待 450RR 亿联仪表：" + err);
-                    try { Thread.sleep(2000); } catch (InterruptedException ignored) {}
+                    try { sleepInterruptibly(2000); } catch (InterruptedException ignored) {}
                 }
             } finally {
                 closeAllSockets();
@@ -356,18 +404,43 @@ public class KoveEasyConnServer {
         }
     }
 
-    private DiscoveredEndpoint discoverEndpoint(String userIp) {
-        if (userIp != null && !userIp.isEmpty()) {
-            return new DiscoveredEndpoint(userIp, KoveEasyConnProtocol.PORT_PROBE, DEFAULT_PACKAGE);
-        }
-        DiscoveredEndpoint nsd = discoverNsd(2200);
-        if (nsd != null) return nsd;
+    private List<DiscoveredEndpoint> discoverEndpoints(String userIp) {
+        List<DiscoveredEndpoint> list = new ArrayList<>();
+        java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
 
-        String gw = resolveWifiGateway();
-        if (gw != null && !gw.isEmpty()) {
-            return new DiscoveredEndpoint(gw, KoveEasyConnProtocol.PORT_PROBE, DEFAULT_PACKAGE);
+        // 1. Explicit manual IP override
+        if (userIp != null && !userIp.isEmpty()) {
+            addCandidate(list, seen, userIp, KoveEasyConnProtocol.PORT_PROBE, DEFAULT_PACKAGE);
         }
-        return null;
+
+        // 2. NSD _EasyConn._tcp. discovery (with MulticastLock + strict IPv4 filtering)
+        DiscoveredEndpoint nsd = discoverNsd(2200);
+        if (nsd != null) {
+            MoTouDiagnosticLogger.log("EASYCONN", "mDNS 发现亿联仪表: " + nsd.address + ":" + nsd.probePort + " pkg=" + nsd.packageName);
+            addCandidate(list, seen, nsd.address, nsd.probePort, nsd.packageName);
+        }
+
+        // 3. BLE 0x53 / WifiNetworkSpecifier / P2P GO hinted dash IP
+        String hinted = hintedDashIp;
+        if (hinted != null && !hinted.isEmpty()) {
+            String pkg = nsd != null ? nsd.packageName : DEFAULT_PACKAGE;
+            addCandidate(list, seen, hinted, KoveEasyConnProtocol.PORT_PROBE, pkg);
+        }
+
+        // 4. All active Wi-Fi / Wi-Fi Direct (p2p-*) / softAP gateways via KoveWifiNetworkBinder
+        for (String gw : KoveWifiNetworkBinder.discoverCandidateGateways(context)) {
+            addCandidate(list, seen, gw, KoveEasyConnProtocol.PORT_PROBE, DEFAULT_PACKAGE);
+        }
+        return list;
+    }
+
+    private static void addCandidate(List<DiscoveredEndpoint> list, java.util.Set<String> seen,
+                                     String ip, int port, String pkg) {
+        if (ip == null || ip.isEmpty()) return;
+        String key = ip + ":" + port;
+        if (seen.add(key)) {
+            list.add(new DiscoveredEndpoint(ip, port, pkg != null && !pkg.isEmpty() ? pkg : DEFAULT_PACKAGE));
+        }
     }
 
     private DiscoveredEndpoint discoverNsd(long timeoutMs) {
@@ -375,7 +448,16 @@ public class KoveEasyConnServer {
         final DiscoveredEndpoint[] found = new DiscoveredEndpoint[1];
         NsdManager nsd = null;
         NsdManager.DiscoveryListener listener = null;
+        WifiManager.MulticastLock multicastLock = null;
         try {
+            WifiManager wm = (WifiManager) context.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+                try {
+                    multicastLock = wm.createMulticastLock("MoTouEasyConnMdns");
+                    multicastLock.setReferenceCounted(false);
+                    multicastLock.acquire();
+                } catch (Exception ignored) {}
+            }
             nsd = (NsdManager) context.getSystemService(Context.NSD_SERVICE);
             if (nsd == null) return null;
             final NsdManager mgr = nsd;
@@ -396,14 +478,17 @@ public class KoveEasyConnServer {
                             public void onServiceResolved(NsdServiceInfo resolved) {
                                 InetAddress host = resolved.getHost();
                                 int port = resolved.getPort();
-                                if (host != null && !host.isLoopbackAddress() && port > 0 && port <= 65535) {
+                                // Strictly require IPv4 (reject IPv6 link-local fe80:: that breaks EasyConn TCP probe)
+                                if (host instanceof Inet4Address && !host.isLoopbackAddress() && port > 0 && port <= 65535) {
+                                    String addr = host.getHostAddress();
+                                    if (addr == null || addr.startsWith("127.")) return;
                                     String pkg = DEFAULT_PACKAGE;
                                     Map<String, byte[]> attrs = resolved.getAttributes();
                                     if (attrs != null && attrs.get("packagename") != null) {
                                         String p = new String(attrs.get("packagename"), StandardCharsets.UTF_8).trim();
                                         if (!p.isEmpty()) pkg = p;
                                     }
-                                    found[0] = new DiscoveredEndpoint(host.getHostAddress(), port, pkg);
+                                    found[0] = new DiscoveredEndpoint(addr, port, pkg);
                                     latch.countDown();
                                 }
                             }
@@ -419,15 +504,19 @@ public class KoveEasyConnServer {
             if (nsd != null && listener != null) {
                 try { nsd.stopServiceDiscovery(listener); } catch (Exception ignored) {}
             }
+            if (multicastLock != null && multicastLock.isHeld()) {
+                try { multicastLock.release(); } catch (Exception ignored) {}
+            }
         }
         return found[0];
     }
 
     private void probeCluster(DiscoveredEndpoint ep) throws Exception {
         IOException lastErr = null;
-        for (int attempt = 1; attempt <= 3 && running.get(); attempt++) {
-            try (Socket sock = new Socket()) {
-                sock.connect(new InetSocketAddress(ep.address, ep.probePort), 3000);
+        for (int attempt = 1; attempt <= 2 && running.get(); attempt++) {
+            // Bind outgoing probe socket to Wi-Fi/P2P network so Android 4G/5G cellular NEVER hijacks 10930!
+            try (Socket sock = KoveWifiNetworkBinder.openClusterSocket(context, ep.address, ep.probePort, 3000)) {
+                sock.setTcpNoDelay(true);
                 sock.setSoTimeout(4000);
                 JSONObject req = new JSONObject();
                 req.put("phoneType", "Android");
@@ -442,12 +531,13 @@ public class KoveEasyConnServer {
                 JSONObject ack = new JSONObject(txt);
                 if (reply.command == KoveEasyConnProtocol.CMD_PROBE_ACK && ack.optBoolean("status", false)) {
                     Log.i(TAG, "EasyConn probe accepted by " + ep.address + ": " + txt);
+                    MoTouDiagnosticLogger.log("EASYCONN", "探测 " + ep.address + ":" + ep.probePort + " 成功: " + txt + "，等待仪表回连 10922/10921/10920");
                     return;
                 }
                 throw new IOException("仪表拒绝投屏探测: " + txt);
             } catch (IOException ioe) {
                 lastErr = ioe;
-                Thread.sleep(800);
+                if (attempt < 2) Thread.sleep(600);
             }
         }
         throw lastErr != null ? lastErr : new IOException("探测 10930 失败");
@@ -478,6 +568,7 @@ public class KoveEasyConnServer {
                     Socket client = ss.accept();
                     trackSocket(client);
                     client.setTcpNoDelay(true);
+                    MoTouDiagnosticLogger.log("EASYCONN", "仪表已回连端口 " + port + " (" + client.getRemoteSocketAddress() + ")");
                     if (port == KoveEasyConnProtocol.PORT_VIDEO) {
                         try { client.setSendBufferSize(65536); } catch (Exception ignored) {}
                         videoClient = client;
@@ -775,7 +866,7 @@ public class KoveEasyConnServer {
                 reply.put("phoneModel", Build.MODEL != null ? Build.MODEL : "Phone");
                 reply.put("phoneOsVersion", Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : "14");
                 reply.put("phoneOs", "Android");
-                reply.put("package", DEFAULT_PACKAGE);
+                reply.put("package", activePackageName != null && !activePackageName.isEmpty() ? activePackageName : DEFAULT_PACKAGE);
                 reply.put("versionCode", 10100);
                 reply.put("token", 0);
                 reply.put("pubkey", Base64.encodeToString(id.publicKeyDer(), Base64.NO_WRAP));
@@ -787,6 +878,7 @@ public class KoveEasyConnServer {
                 reply.put("appVersionFingerPrint", "motou");
                 sendControlJsonLocked(out, writeLock, req.command + 1, req.identifier, reply);
                 Log.i(TAG, "EasyConn control handshake HUID=" + huid + " OK");
+                MoTouDiagnosticLogger.log("EASYCONN", "10922 身份认证通过 HUID=" + huid + " pkg=" + activePackageName);
                 return false;
             }
             case KoveEasyConnProtocol.CMD_CHECK_SN: {
@@ -836,10 +928,14 @@ public class KoveEasyConnServer {
                         KoveEasyConnProtocol.configCaptureReply(replyCfg)));
                 forceKeyframe();
                 if (lockCustom) {
-                    Log.i(TAG, "EasyConn cluster suggested " + cfg.width + "x" + cfg.height
-                            + " -> custom locked " + targetW + "x" + targetH + "@" + cfg.fps + " ext=" + cfg.extensionFlag);
+                    String m = "EasyConn 仪表建议 " + cfg.width + "x" + cfg.height
+                            + " -> 已按自定义锁定 " + targetW + "x" + targetH + "@" + cfg.fps + " ext=" + cfg.extensionFlag;
+                    Log.i(TAG, m);
+                    MoTouDiagnosticLogger.log("EASYCONN", m);
                 } else {
-                    Log.i(TAG, "EasyConn negotiated " + cfg.width + "x" + cfg.height + "@" + cfg.fps + " ext=" + cfg.extensionFlag);
+                    String m = "EasyConn 协商画幅 " + cfg.width + "x" + cfg.height + "@" + cfg.fps + " ext=" + cfg.extensionFlag;
+                    Log.i(TAG, m);
+                    MoTouDiagnosticLogger.log("EASYCONN", m);
                 }
                 if (connected && changed) {
                     final int w = targetW;
@@ -872,6 +968,7 @@ public class KoveEasyConnServer {
                 break;
             case KoveEasyConnProtocol.AUX_DATA_START:
                 mediaStarted = true;
+                MoTouDiagnosticLogger.log("EASYCONN", "收到仪表 AUX_DATA_START，准备推送视频流");
                 sendAuxLocked(out, writeLock, KoveEasyConnProtocol.auxiliary(KoveEasyConnProtocol.AUX_DATA_START + 1, req.token, new byte[0]));
                 forceKeyframe();
                 break;
@@ -881,6 +978,9 @@ public class KoveEasyConnServer {
                     sendAuxLocked(out, writeLock, KoveEasyConnProtocol.h264Packet(next));
                     sentFrames++;
                     sentBytes += next.length;
+                    if (sentFrames == 1) {
+                        MoTouDiagnosticLogger.log("EASYCONN", "已向亿联仪表送出首帧 H.264 (" + next.length + "B)");
+                    }
                 } else {
                     // 队列暂无新帧时返回标准 4 字节 0，绝不重复发送过期 IDR 破坏 P 帧参考链
                     sendAuxLocked(out, writeLock, new byte[4]);

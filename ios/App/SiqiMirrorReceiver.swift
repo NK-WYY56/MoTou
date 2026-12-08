@@ -9,16 +9,30 @@ final class SiqiMirrorReceiver: @unchecked Sendable {
     private let siqiKove = SiqiKoveOutput()
     private let koveJpeg = KoveJpegOutput()
     private let koveEasyConn = KoveEasyConnOutput()
+    private let koveErya = KoveEryaOutput()
 
     private var running = false
     private var transport: SiqiClusterTransport = .thinkerRide
+    private var mirrorRotation: SiqiMirrorRotation = .auto
     private var listenFD: Int32 = -1
     private var clientFD: Int32 = -1
 
     deinit { stop() }
 
+    func setMirrorRotation(_ rotation: SiqiMirrorRotation) {
+        lock.lock()
+        let changed = (mirrorRotation != rotation)
+        mirrorRotation = rotation
+        let isRunningNow = running
+        lock.unlock()
+        if changed && isRunningNow {
+            forceKeyframe()
+        }
+    }
+
     func start(
         configuration: ReceiverConfiguration,
+        mirrorRotation: SiqiMirrorRotation = .auto,
         onState: @escaping (String) -> Void,
         onSnapshot: @escaping (SiqiClusterSnapshot) -> Void,
         onBroadcastStateChanged: @escaping (Bool) -> Void,
@@ -29,6 +43,7 @@ final class SiqiMirrorReceiver: @unchecked Sendable {
         lock.lock()
         running = true
         transport = configuration.siqiTransport
+        self.mirrorRotation = mirrorRotation
         lock.unlock()
 
         switch configuration.siqiTransport {
@@ -62,7 +77,7 @@ final class SiqiMirrorReceiver: @unchecked Sendable {
                 onLog: onLog,
                 requestKeyframe: {}
             )
-        case .yunmo, .erya:
+        case .yunmo:
             koveJpeg.start(
                 transport: configuration.siqiTransport,
                 targetIP: configuration.koveTargetIP,
@@ -73,6 +88,24 @@ final class SiqiMirrorReceiver: @unchecked Sendable {
                 viewportTop: configuration.viewportTopPixels,
                 viewportHeight: configuration.viewportHeightPixels,
                 lockCustomResolution: configuration.customResolutionOverride,
+                onState: onState,
+                onSnapshot: onSnapshot,
+                onLog: onLog,
+                requestKeyframe: {}
+            )
+        case .erya:
+            koveErya.start(
+                targetIP: configuration.koveTargetIP,
+                videoPort: configuration.eryaVideoPort,
+                controlPort: configuration.eryaControlPort,
+                useTcpControl: configuration.eryaUseTcpControl,
+                useTcpVideo: configuration.eryaUseTcpVideo,
+                streamWidth: configuration.siqiStreamWidth,
+                streamHeight: configuration.siqiStreamHeight,
+                viewportTop: configuration.viewportTopPixels,
+                viewportHeight: configuration.viewportHeightPixels,
+                lockCustomResolution: configuration.customResolutionOverride,
+                aspectFit: true,
                 onState: onState,
                 onSnapshot: onSnapshot,
                 onLog: onLog,
@@ -90,8 +123,18 @@ final class SiqiMirrorReceiver: @unchecked Sendable {
         switch t {
         case .thinkerRide: siqiKove.forceKeyframe()
         case .easyConn: koveEasyConn.forceKeyframe()
-        case .yunmo, .erya: koveJpeg.forceKeyframe()
+        case .yunmo: koveJpeg.forceKeyframe()
+        case .erya: koveErya.forceKeyframe()
         }
+    }
+
+    func hintEasyConnDashIP(_ ip: String) {
+        koveEasyConn.hintDashIP(ip)
+    }
+
+    func hintEryaEndpoint(ip: String, videoPort: UInt16?, controlPort: UInt16?, useTcpControl: Bool?, useTcpVideo: Bool?) {
+        koveErya.hintEndpoint(ip: ip, videoPort: videoPort, controlPort: controlPort,
+                              useTcpControl: useTcpControl, useTcpVideo: useTcpVideo)
     }
 
     func stop() {
@@ -107,6 +150,7 @@ final class SiqiMirrorReceiver: @unchecked Sendable {
         if wasRunning {
             siqiKove.stop()
             koveEasyConn.stop()
+            koveErya.stop()
             koveJpeg.stop()
         }
     }
@@ -181,17 +225,28 @@ final class SiqiMirrorReceiver: @unchecked Sendable {
             onLog("系统屏幕直播已连入，开始转发手机画面至仪表")
             DispatchQueue.main.async { onBroadcastStateChanged(true) }
 
+            var lastLoggedOrientKey: (UInt8, Int)? = nil
             while isRunning() {
                 do {
                     let pkt = try SiqiMirrorWire.readFrame { try readExact(client, count: $0) }
-                    let orient = CGImagePropertyOrientation(rawValue: UInt32(pkt.orientation)) ?? .up
+                    lock.lock()
+                    let activeRot = mirrorRotation
+                    lock.unlock()
+                    let resolvedRaw = activeRot.resolvedExifOrientation(fromReplayKitRaw: pkt.orientation)
+                    if lastLoggedOrientKey == nil || lastLoggedOrientKey! != (pkt.orientation, activeRot.rawValue) {
+                        lastLoggedOrientKey = (pkt.orientation, activeRot.rawValue)
+                        onLog("手机镜像方向：ReplayKit=\(pkt.orientation) + 自定义「\(activeRot.title)」→ EXIF=\(resolvedRaw)")
+                    }
+                    let orient = CGImagePropertyOrientation(rawValue: UInt32(resolvedRaw)) ?? .up
                     switch activeTransport {
                     case .thinkerRide:
                         siqiKove.append(pkt.annexB, codec: .h264, keyframe: pkt.isKeyframe, orientation: orient)
                     case .easyConn:
                         koveEasyConn.append(pkt.annexB, codec: .h264, keyframe: pkt.isKeyframe, orientation: orient)
-                    case .yunmo, .erya:
+                    case .yunmo:
                         koveJpeg.append(pkt.annexB, codec: .h264, keyframe: pkt.isKeyframe, orientation: orient)
+                    case .erya:
+                        koveErya.append(pkt.annexB, codec: .h264, keyframe: pkt.isKeyframe, orientation: orient)
                     }
                 } catch {
                     break

@@ -214,6 +214,10 @@ final class KoveEasyConnOutput {
         session?.forceKeyframe()
     }
 
+    func hintDashIP(_ ip: String) {
+        session?.hintDashIP(ip)
+    }
+
     func stop() {
         guard let previous = session else { return }
         session = nil
@@ -267,6 +271,8 @@ final class KoveEasyConnOutput {
         private var congestionResets: Int64 = 0
         private var currentSummary = "正在准备 450RR（亿联仪表）服务"
         private var activePeerIP: String?
+        private var activePackageName = "net.easyconn.carman"
+        private var hintedDashIP: String = ""
 
         // Codec pipeline (all decoder/encoder instances touched exclusively on `queue`)
         private var queuedInput = 0
@@ -807,10 +813,25 @@ final class KoveEasyConnOutput {
             }
         }
 
+        func hintDashIP(_ ip: String) {
+            let clean = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard KoveEcBtpProtocol.isValidIPv4(clean) else { return }
+            lock.lock()
+            hintedDashIP = clean
+            lock.unlock()
+            onLog("EasyConn 收到蓝牙 0x53 上报仪表 IP：\(clean)")
+        }
+
         private func sessionLoop() {
             while active {
                 var targetAddr = targetIP.trimmingCharacters(in: .whitespacesAndNewlines)
                 if targetAddr == "192.168.4.1" { targetAddr = "" }
+                if targetAddr.isEmpty {
+                    lock.lock()
+                    let bleIP = hintedDashIP
+                    lock.unlock()
+                    if !bleIP.isEmpty { targetAddr = bleIP }
+                }
 
                 do {
                     guard let localIP = ReceiverConfiguration.wifiIPv4Address() else {
@@ -831,6 +852,9 @@ final class KoveEasyConnOutput {
                         var parts = localIP.split(separator: ".").map(String.init)
                         if parts.count == 4 { parts[3] = "1"; targetAddr = parts.joined(separator: ".") }
                     }
+                    lock.lock()
+                    activePackageName = probePkg
+                    lock.unlock()
                     guard !targetAddr.isEmpty, targetAddr != localIP else {
                         publishState("未检测到 450RR 亿联仪表网关地址", peerIP: nil)
                         Thread.sleep(forTimeInterval: 2.0)
@@ -1220,6 +1244,9 @@ final class KoveEasyConnOutput {
                             let huid = (obj["HUID"] ?? obj["huid"]).map { "\($0)" } ?? ""
                             guard !huid.isEmpty else { throw KoveProtocolError.protocolFailure("EasyConn 缺少 HUID") }
                             let sig = try identity.signRawHuid(huid)
+                            lock.lock()
+                            let pkg = activePackageName.isEmpty ? "net.easyconn.carman" : activePackageName
+                            lock.unlock()
                             let replyObj: [String: Any] = [
                                 "pxcVersion": "1.0.2",
                                 "phoneUUID": identity.phoneID,
@@ -1227,7 +1254,7 @@ final class KoveEasyConnOutput {
                                 "phoneModel": UIDevice.current.model,
                                 "phoneOsVersion": UIDevice.current.systemVersion,
                                 "phoneOs": "Android",
-                                "package": "net.easyconn.carman",
+                                "package": pkg,
                                 "versionCode": 10100,
                                 "token": 0,
                                 "pubkey": try identity.publicKeySPKI().base64EncodedString(),

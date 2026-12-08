@@ -27,6 +27,8 @@ struct ReceiverConfiguration {
     var koveTargetIP = "192.168.4.1"
     var eryaVideoPort: UInt16 = 11111
     var eryaControlPort: UInt16 = 11113
+    var eryaUseTcpControl = true
+    var eryaUseTcpVideo = true
     /// Output stream resolution written into the 69-byte SiQi header and H.264 encoder.
     var siqiStreamWidth = SiqiKoveProtocol.width
     var siqiStreamHeight = SiqiKoveProtocol.height
@@ -55,6 +57,20 @@ struct ReceiverConfiguration {
 
     static func wifiIPv4Address() -> String? {
         localIPv4Addresses(interface: "en0").first
+    }
+
+    /// Returns en0 Wi-Fi IPv4 when joined to a cluster AP, or iPhone Personal Hotspot bridge100/ap1 IPv4
+    /// (e.g. 172.20.10.1) when a 2026 Kove 450RR 曼岛2 / Erya BLE cluster joins the iPhone's Personal Hotspot!
+    static func hotspotOrWiFiIPv4Address() -> String? {
+        if let en0 = localIPv4Addresses(interface: "en0").first {
+            return en0
+        }
+        for iface in ["bridge100", "ap1"] {
+            if let ip = localIPv4Addresses(interface: iface).first {
+                return ip
+            }
+        }
+        return nil
     }
 
     static func localIPv4Addresses(interface: String? = nil) -> [String] {

@@ -16,8 +16,9 @@ import com.carplay.siqirelay.carplay.DiPlayConfigOptimizer;
 import com.carplay.siqirelay.carplay.PhoneScreenMirrorStreamer;
 import com.carplay.siqirelay.kove.KoveClusterServer;
 import com.carplay.siqirelay.kove.KoveEasyConnServer;
+import com.carplay.siqirelay.kove.KoveEryaClient;
+import com.carplay.siqirelay.kove.KoveEryaProvisioner;
 import com.carplay.siqirelay.kove.KoveJpegClusterClient;
-import com.shilapi.xcertplay.SiQiRelayBridge;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -200,9 +201,7 @@ public final class MoTouDiagnosticLogger {
         record("CHECK", "设备: " + quickHeaderSummary(ctx));
         DiPlayConfigOptimizer.BikePresetSpec spec = DiPlayConfigOptimizer.getActivePresetSpec(ctx);
         int srcMode = DiPlayConfigOptimizer.getProjectionSourceMode(ctx);
-        String srcName = srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE
-                ? "本机 CarLife"
-                : (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_MIRROR ? "手机镜像" : "无线 CarPlay 中继");
+        String srcName = srcMode == DiPlayConfigOptimizer.SOURCE_MODE_MIRROR ? "手机镜像" : "本机 CarLife";
         record("CHECK", "当前模式: " + srcName + " | 预设=" + spec.title
                 + " (id=" + spec.id + ", transport=" + transportName(spec.transport)
                 + ", stream=" + spec.streamWidth + "x" + spec.streamHeight + ")");
@@ -212,6 +211,8 @@ public final class MoTouDiagnosticLogger {
         if (svc != null) {
             KoveClusterServer cs = svc.getClusterServer();
             KoveEasyConnServer ec = svc.getEasyConnServer();
+            KoveEryaClient erya = svc.getEryaClient();
+            KoveEryaProvisioner eryaProv = svc.getEryaProvisioner();
             KoveJpegClusterClient jc = svc.getJpegClusterClient();
             CarLifeLocalReceiver cl = svc.getCarLifeReceiver();
             PhoneScreenMirrorStreamer pms = svc.getPhoneMirrorStreamer();
@@ -229,8 +230,17 @@ public final class MoTouDiagnosticLogger {
                         + " congestionResets=" + ec.getCongestionResets()
                         + " status=" + ec.getStatusText());
             }
+            if (erya != null) {
+                record("ERYA", "尔雅服务: running=" + erya.isRunning()
+                        + " conn=" + erya.isConnected()
+                        + " mode=" + (erya.isH264Mode() ? "H.264" : "JPEG")
+                        + " negotiated=" + erya.getNegotiatedWidth() + "x" + erya.getNegotiatedHeight() + "@" + erya.getTargetFps() + "fps"
+                        + " frames=" + erya.getSentFrames()
+                        + " status=" + erya.getStatusText()
+                        + (eryaProv != null ? (" | prov=" + eryaProv.getStatusText()) : ""));
+            }
             if (jc != null) {
-                record("JPEG", "Yunmo/Erya: conn=" + jc.isConnected()
+                record("JPEG", "Yunmo 625X: conn=" + jc.isConnected()
                         + " frames=" + jc.getSentFrames()
                         + " status=" + jc.getStatusText());
             }
@@ -246,11 +256,6 @@ public final class MoTouDiagnosticLogger {
         } else {
             record("CHECK", "BridgeService 暂未绑定");
         }
-        record("CARPLAY", "DiPlay CarPlay: hasSession=" + SiQiRelayBridge.hasSession()
-                + " active=" + SiQiRelayBridge.isSessionActive()
-                + " video=" + SiQiRelayBridge.isMainVideoActive()
-                + " stage=" + SiQiRelayBridge.getSessionStage()
-                + " hint=" + SiQiRelayBridge.getLastDiagnosticHint());
         record("CHECK", "=== 本机环境自检结束 ===");
     }
 
@@ -262,6 +267,7 @@ public final class MoTouDiagnosticLogger {
 
         KoveClusterServer cs = svc != null ? svc.getClusterServer() : null;
         KoveEasyConnServer ec = svc != null ? svc.getEasyConnServer() : null;
+        KoveEryaClient erya = svc != null ? svc.getEryaClient() : null;
         KoveJpegClusterClient jc = svc != null ? svc.getJpegClusterClient() : null;
         CarLifeLocalReceiver cl = svc != null ? svc.getCarLifeReceiver() : null;
         PhoneScreenMirrorStreamer pms = svc != null ? svc.getPhoneMirrorStreamer() : null;
@@ -273,10 +279,15 @@ public final class MoTouDiagnosticLogger {
             clusterStage = clusterOk
                     ? ("亿联✓(" + ec.getNegotiatedWidth() + "×" + ec.getNegotiatedHeight() + "@" + ec.getTargetFps() + "fps)")
                     : "亿联·";
-        } else if (spec.transport == DiPlayConfigOptimizer.TRANSPORT_YUNMO
-                || spec.transport == DiPlayConfigOptimizer.TRANSPORT_ERYA) {
+        } else if (spec.transport == DiPlayConfigOptimizer.TRANSPORT_ERYA) {
+            clusterOk = erya != null && erya.isConnected();
+            clusterStage = clusterOk
+                    ? ("尔雅✓(" + erya.getNegotiatedWidth() + "×" + erya.getNegotiatedHeight()
+                    + (erya.isH264Mode() ? " H.264)" : " JPEG)"))
+                    : "尔雅·";
+        } else if (spec.transport == DiPlayConfigOptimizer.TRANSPORT_YUNMO) {
             clusterOk = jc != null && jc.isConnected();
-            clusterStage = clusterOk ? "直连仪表✓" : "直连仪表·";
+            clusterStage = clusterOk ? "云摩✓" : "云摩·";
         } else {
             boolean ctrl = cs != null && cs.isClusterControlConnected();
             boolean vid = cs != null && cs.isVideoStreamingActive();
@@ -289,12 +300,9 @@ public final class MoTouDiagnosticLogger {
         if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_MIRROR) {
             sourceOk = pms != null && pms.isMirroring();
             sourceStage = sourceOk ? "镜像✓" : "镜像·";
-        } else if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
+        } else {
             sourceOk = cl != null && (cl.getState() == CarLifeLocalReceiver.State.STREAMING || cl.hasReceivedVideo());
             sourceStage = sourceOk ? "CarLife✓" : (cl != null && cl.isRunning() ? "CarLife等连" : "CarLife·");
-        } else {
-            sourceOk = SiQiRelayBridge.isMainVideoActive();
-            sourceStage = sourceOk ? "CarPlay✓" : (SiQiRelayBridge.hasSession() ? "CarPlay握手中" : "CarPlay·");
         }
 
         String strip = (wifiIp != null ? "Wi-Fi✓ " : "Wi-Fi✗ ")
@@ -331,12 +339,10 @@ public final class MoTouDiagnosticLogger {
 
         if (!sourceOk) {
             causes.add("仪表通道已连接，但投屏源（" + sourceStage + "）尚未出图");
-            if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
-                tips.add("打开手机系统自带车联（CarWith / Car+ / Jovi InCar / 荣耀车联）并选 CarLife 无线连接");
-            } else if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_MIRROR) {
+            if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_MIRROR) {
                 tips.add("回到首页点「启动手机镜像」并同意系统录屏权限");
             } else {
-                tips.add("回到首页点「启动无线 CarPlay」或确认 iPhone 已与中继机配对");
+                tips.add("打开手机系统自带车联（CarWith / Car+ / Jovi InCar / 荣耀车联）并选 CarLife 无线连接");
             }
             tips.add(spec.projectionEntryGuide);
             return new DiagnosisReport(DiagnosisReport.SEVERITY_WARN, "仪表已连接，等待画面输入", strip, causes, tips);
@@ -432,9 +438,9 @@ public final class MoTouDiagnosticLogger {
             proc = new ProcessBuilder(
                     "logcat", "-d", "-v", "time", "-t", String.valueOf(maxLines),
                     "MoTouDiag:V", "BridgeService:V", "KoveClusterServer:V",
-                    "KoveEasyConnServer:V", "KoveJpegCluster:V", "VirtualDisplayStreamer:V",
-                    "CarPlayPipeline:V", "PhoneMirrorStreamer:V", "CarLifeLocalReceiver:V",
-                    "AutoConnectManager:V", "DiPlayConfigOptimizer:V", "*:W"
+                    "KoveEasyConnServer:V", "KoveEryaClient:V", "KoveJpegCluster:V",
+                    "VirtualDisplayStreamer:V", "CarPlayPipeline:V", "PhoneMirrorStreamer:V",
+                    "CarLifeLocalReceiver:V", "DiPlayConfigOptimizer:V", "*:W"
             ).redirectErrorStream(true).start();
             StringBuilder out = new StringBuilder();
             try (BufferedReader br = new BufferedReader(
@@ -472,7 +478,7 @@ public final class MoTouDiagnosticLogger {
         switch (t) {
             case DiPlayConfigOptimizer.TRANSPORT_EASYCONN: return "EasyConn/PXC";
             case DiPlayConfigOptimizer.TRANSPORT_YUNMO: return "Yunmo-JPEG";
-            case DiPlayConfigOptimizer.TRANSPORT_ERYA: return "Erya-JPEG";
+            case DiPlayConfigOptimizer.TRANSPORT_ERYA: return "Erya(H.264/JPEG)";
             default: return "ThinkerRide(思骑)";
         }
     }

@@ -15,9 +15,11 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.1.1</string>
+	<string>1.1.2</string>
 	<key>CFBundleVersion</key>
-	<string>4</string>
+	<string>7</string>
+	<key>MoTouDisplayVersion</key>
+	<string>v1.1.2-beta3</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -39,7 +41,9 @@
 		<true/>
 	</dict>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>摩投 使用蓝牙保持与本机配件及音频设备的协同连接。</string>
+	<string>摩投 使用蓝牙与凯越 450RR 曼岛二代、思骑及亿联仪表完成无线建链与唤醒。</string>
+	<key>NSCameraUsageDescription</key>
+	<string>摩投 仅在您扫描凯越仪表投屏二维码时使用相机，不会保存或上传任何画面。</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_airplay._tcp</string>

@@ -41,216 +41,19 @@
                 android:textColor="@color/diplay_text_primary"
                 android:textSize="22sp"
                 android:textStyle="bold" />
-        </LinearLayout>
-
-        <!-- SECTION 1: AUDIO & SIRI ROUTING -->
-        <LinearLayout
-            android:id="@+id/card_settings_audio"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:padding="20dp"
-            android:layout_marginBottom="14dp">
 
             <TextView
-                android:id="@+id/tv_kicker_audio"
+                android:id="@+id/tv_settings_version_badge"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:letterSpacing="0.08"
-                android:text="音频与 SIRI"
-                android:textSize="12sp"
+                android:paddingHorizontal="10dp"
+                android:paddingVertical="4dp"
+                android:text="v1.1.2-beta3"
+                android:textSize="11.5sp"
                 android:textStyle="bold" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:gravity="center_vertical"
-                android:layout_marginTop="12dp">
-
-                <LinearLayout
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:layout_marginEnd="12dp"
-                    android:orientation="vertical">
-
-                    <TextView
-                        android:id="@+id/tv_headset_audio_title"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="声音与 Siri 走 iPhone 蓝牙耳机"
-                        android:textColor="@color/diplay_text_primary"
-                        android:textSize="16sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/tv_headset_audio_desc"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="4dp"
-                        android:text="开启后关闭手机端外放与麦克风占用，音乐、导航语音、通话和 Siri 语音均由 iPhone 直接输出到蓝牙头盔耳机（切换时自动重连生效）。"
-                        android:textColor="@color/diplay_text_secondary"
-                        android:textSize="13sp"
-                        android:lineSpacingMultiplier="1.25" />
-                </LinearLayout>
-
-                <Switch
-                    android:id="@+id/sw_headset_audio"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:checked="true" />
-            </LinearLayout>
         </LinearLayout>
 
-        <!-- SECTION 2: AUTOMATION & STREAM MODE -->
-        <LinearLayout
-            android:id="@+id/card_settings_auto"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:padding="20dp"
-            android:layout_marginBottom="14dp">
-
-            <TextView
-                android:id="@+id/tv_kicker_auto"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:letterSpacing="0.08"
-                android:text="连接与后台模式"
-                android:textSize="12sp"
-                android:textStyle="bold" />
-
-            <!-- Auto Connect Switch -->
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:gravity="center_vertical"
-                android:layout_marginTop="12dp">
-
-                <LinearLayout
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:layout_marginEnd="12dp"
-                    android:orientation="vertical">
-
-                    <TextView
-                        android:id="@+id/tv_auto_connect_title"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="连车无感自动连接"
-                        android:textColor="@color/diplay_text_primary"
-                        android:textSize="16sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/tv_auto_connect_summary"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="4dp"
-                        android:text="第 1 步车机仪表连接成功后，后台自动启动无线 CarPlay（手机无需亮屏）"
-                        android:textColor="@color/diplay_text_secondary"
-                        android:textSize="13sp"
-                        android:lineSpacingMultiplier="1.2" />
-                </LinearLayout>
-
-                <Switch
-                    android:id="@+id/sw_auto_connect"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:checked="true" />
-            </LinearLayout>
-
-            <!-- Auto Background Switch -->
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:gravity="center_vertical"
-                android:layout_marginTop="16dp">
-
-                <LinearLayout
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:layout_marginEnd="12dp"
-                    android:orientation="vertical">
-
-                    <TextView
-                        android:id="@+id/tv_auto_bg_title"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="自动连接后退回后台"
-                        android:textColor="@color/diplay_text_primary"
-                        android:textSize="16sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/tv_auto_bg_desc"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="4dp"
-                        android:text="自动任务拉起并激活 CarPlay 后自动收起界面，不影响锁屏放兜里"
-                        android:textColor="@color/diplay_text_secondary"
-                        android:textSize="13sp"
-                        android:lineSpacingMultiplier="1.2" />
-                </LinearLayout>
-
-                <Switch
-                    android:id="@+id/sw_auto_background"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:checked="true" />
-            </LinearLayout>
-
-            <!-- Virtual Display Switch (hidden from UI; always enabled under the hood) -->
-            <LinearLayout
-                android:id="@+id/row_virtual_mode"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:gravity="center_vertical"
-                android:visibility="gone"
-                android:layout_marginTop="16dp">
-
-                <LinearLayout
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:layout_marginEnd="12dp"
-                    android:orientation="vertical">
-
-                    <TextView
-                        android:id="@+id/tv_virtual_title"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="虚拟屏离屏推流 (方案 A)"
-                        android:textColor="@color/diplay_text_primary"
-                        android:textSize="16sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/tv_virtual_mode_desc"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="4dp"
-                        android:text="手机锁屏或切出其他应用时仍保持 CarPlay 稳定推流至仪表"
-                        android:textColor="@color/diplay_text_secondary"
-                        android:textSize="13sp"
-                        android:lineSpacingMultiplier="1.2" />
-                </LinearLayout>
-
-                <Switch
-                    android:id="@+id/sw_virtual_mode"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:checked="true" />
-            </LinearLayout>
-        </LinearLayout>
-
-        <!-- SECTION 3: DISPLAY & LAYOUT PRESETS -->
+        <!-- SECTION 1: DISPLAY & PROTOCOL PRESETS -->
         <LinearLayout
             android:id="@+id/card_settings_display"
             android:layout_width="match_parent"
@@ -264,11 +67,10 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:letterSpacing="0.08"
-                android:text="仪表画面参数"
+                android:text="仪表画面与协议"
                 android:textSize="12sp"
                 android:textStyle="bold" />
 
-            <!-- 1. Built-in Vehicle / Connection Protocol Picker (Always active; never overwritten by Custom Resolution) -->
             <TextView
                 android:id="@+id/tv_bike_model_label"
                 android:layout_width="wrap_content"
@@ -279,7 +81,6 @@
                 android:textSize="14sp"
                 android:textStyle="bold" />
 
-            <!-- iOS-style floating popup selector trigger button -->
             <LinearLayout
                 android:id="@+id/row_bike_model_picker"
                 android:layout_width="match_parent"
@@ -328,10 +129,10 @@
                 android:layout_height="42dp"
                 android:layout_marginTop="10dp"
                 android:visibility="gone"
-                android:text="配置仪表 IP 与端口（625X / Erya / 亿联）"
+                android:text="配置仪表直连 IP 与端口"
                 android:textSize="13sp" />
 
-            <!-- 2. Independent Custom Resolution Override (can be enabled alongside ANY protocol above) -->
+            <!-- Independent Custom Resolution Override -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -360,7 +161,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp"
-                        android:text="可与上方任意车型协议同时启用：开启后保留所选连接协议，按自定义推流宽高、画布与视口参数推流；关闭则使用协议默认标定/协商分辨率。"
+                        android:text="可与任意车型协议同时启用：开启后保留连接协议并按自定义推流与画布尺寸输出；关闭则按协议默认/协商尺寸。"
                         android:textColor="@color/diplay_text_secondary"
                         android:textSize="12sp"
                         android:lineSpacingMultiplier="1.2" />
@@ -392,7 +193,7 @@
                 android:textSize="13sp"
                 android:textStyle="bold" />
 
-            <!-- 3. Icon Size (applies when Custom Resolution override is OFF) -->
+            <!-- Icon / Canvas Size (for 450RR ThinkerRide CarLife canvas scaling) -->
             <LinearLayout
                 android:id="@+id/layout_icon_size_box"
                 android:layout_width="match_parent"
@@ -404,7 +205,7 @@
                     android:id="@+id/tv_icon_size_label"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="CarPlay 图标大小"
+                    android:text="450RR 画面图标缩放"
                     android:textColor="@color/diplay_text_primary"
                     android:textSize="14sp"
                     android:textStyle="bold" />
@@ -446,18 +247,9 @@
                         android:textSize="12sp" />
                 </LinearLayout>
             </LinearLayout>
-
-            <Button
-                android:id="@+id/btn_optimize_config"
-                android:layout_width="match_parent"
-                android:layout_height="44dp"
-                android:layout_marginTop="14dp"
-                android:text="应用当前画面参数"
-                android:textSize="13sp"
-                android:textStyle="bold" />
         </LinearLayout>
 
-        <!-- SECTION 4: DIAGNOSTIC & UTILITY TOOLS -->
+        <!-- SECTION 2: DIAGNOSTIC & GUIDE -->
         <LinearLayout
             android:id="@+id/card_settings_tools"
             android:layout_width="match_parent"
@@ -471,45 +263,17 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:letterSpacing="0.08"
-                android:text="调试与辅助工具"
+                android:text="调试与诊断"
                 android:textSize="12sp"
                 android:textStyle="bold" />
 
-            <LinearLayout
+            <Button
+                android:id="@+id/btn_force_idr"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:layout_marginTop="12dp">
-
-                <Button
-                    android:id="@+id/btn_force_idr"
-                    android:layout_width="0dp"
-                    android:layout_height="42dp"
-                    android:layout_weight="1"
-                    android:layout_marginEnd="5dp"
-                    android:maxLines="1"
-                    android:text="刷新仪表画面"
-                    android:textSize="12sp" />
-
-                <Button
-                    android:id="@+id/btn_scan_usb"
-                    android:layout_width="0dp"
-                    android:layout_height="42dp"
-                    android:layout_weight="1"
-                    android:layout_marginStart="5dp"
-                    android:maxLines="1"
-                    android:text="扫描 USB 盒子"
-                    android:textSize="12sp" />
-            </LinearLayout>
-
-            <TextView
-                android:id="@+id/tv_dongle_status"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:text="有线 USB 盒子: 未接入"
-                android:textColor="@color/diplay_text_secondary"
-                android:textSize="12sp" />
+                android:layout_height="42dp"
+                android:layout_marginTop="12dp"
+                android:text="强制刷新仪表画面（关键帧）"
+                android:textSize="13sp" />
 
             <Button
                 android:id="@+id/btn_diagnostic_log"
@@ -527,81 +291,9 @@
                 android:layout_marginTop="10dp"
                 android:text="查看首次使用说明（新手必看）"
                 android:textSize="13sp" />
-
-            <Button
-                android:id="@+id/btn_diplay_advanced"
-                android:layout_width="match_parent"
-                android:layout_height="44dp"
-                android:layout_marginTop="10dp"
-                android:text="打开 DiPlay 完整高级设置"
-                android:textSize="13sp"
-                android:textStyle="bold" />
-
-            <!-- Handlebar Key Test Simulator -->
-            <TextView
-                android:id="@+id/tv_key_test_label"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="16dp"
-                android:text="蓝牙手把按键模拟测试"
-                android:textColor="@color/diplay_text_primary"
-                android:textSize="13sp"
-                android:textStyle="bold" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:layout_marginTop="8dp">
-
-                <Button
-                    android:id="@+id/btn_key_up"
-                    android:layout_width="0dp"
-                    android:layout_height="40dp"
-                    android:layout_weight="1"
-                    android:layout_marginEnd="3dp"
-                    android:text="▲ 上"
-                    android:textSize="12sp" />
-
-                <Button
-                    android:id="@+id/btn_key_down"
-                    android:layout_width="0dp"
-                    android:layout_height="40dp"
-                    android:layout_weight="1"
-                    android:layout_marginHorizontal="3dp"
-                    android:text="▼ 下"
-                    android:textSize="12sp" />
-
-                <Button
-                    android:id="@+id/btn_key_confirm"
-                    android:layout_width="0dp"
-                    android:layout_height="40dp"
-                    android:layout_weight="1"
-                    android:layout_marginHorizontal="3dp"
-                    android:text="✔ 确认"
-                    android:textSize="12sp" />
-
-                <Button
-                    android:id="@+id/btn_key_back"
-                    android:layout_width="0dp"
-                    android:layout_height="40dp"
-                    android:layout_weight="1"
-                    android:layout_marginStart="3dp"
-                    android:text="↩ 返回"
-                    android:textSize="12sp" />
-            </LinearLayout>
-
-            <TextView
-                android:id="@+id/tv_settings_key_log"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:text="按键监听就绪"
-                android:textColor="@color/diplay_text_secondary"
-                android:textSize="12sp" />
         </LinearLayout>
 
-        <!-- SECTION 5: OPEN-SOURCE CREDITS -->
+        <!-- SECTION 3: ABOUT & OPEN-SOURCE CREDITS -->
         <LinearLayout
             android:id="@+id/card_settings_credits"
             android:layout_width="match_parent"
@@ -619,28 +311,30 @@
                 android:textStyle="bold" />
 
             <TextView
+                android:id="@+id/tv_app_version_info"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="当前版本：v1.1.2-beta3"
+                android:textColor="@color/diplay_text_primary"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <TextView
                 android:id="@+id/tv_credits_summary"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:text="摩投 遵循原始开源协议并致敬以下开源项目：\n• DiPlay (github.com/shihabal3amri/DiPlay, GPL-3.0)\n• xcertplay (github.com/shilapi/xcertplay, GPL-3.0)\n• DiAuto UI (github.com/shihabal3amri/DiAuto, AGPL-3.0)\n• LIVI / Showcase / SpeexDSP / Concentus / JmDNS / Bouncy Castle"
+                android:layout_marginTop="6dp"
+                android:text="摩投 遵循原始开源协议并致敬以下开源项目：\n• CarWithin (github.com/xmz28/CarWithin, GPL-3.0 / AGPL-3.0)\n• MOTO-HUB (github.com/nicola1573/MOTO-HUB, AGPL-3.0)\n• DiAuto UI (github.com/shihabal3amri/DiAuto, AGPL-3.0)\n• ZXing Core (Apache-2.0)"
                 android:textColor="@color/diplay_text_secondary"
                 android:textSize="12sp"
                 android:lineSpacingMultiplier="1.25" />
-
-            <Button
-                android:id="@+id/btn_open_source_credits"
-                android:layout_width="match_parent"
-                android:layout_height="42dp"
-                android:layout_marginTop="12dp"
-                android:text="查看完整开源声明与作者仓库"
-                android:textSize="13sp" />
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="horizontal"
-                android:layout_marginTop="10dp">
+                android:layout_marginTop="12dp">
 
                 <Button
                     android:id="@+id/btn_author_github"

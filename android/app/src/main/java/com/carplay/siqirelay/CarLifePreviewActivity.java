@@ -27,7 +27,6 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.carplay.siqirelay.carlife.CarLifeLocalReceiver;
-import com.carplay.siqirelay.input.HandlebarKeyBridge;
 
 /**
  * Fullscreen landscape interactive preview for local Baidu CarLife mode.
@@ -190,6 +189,13 @@ public class CarLifePreviewActivity extends Activity {
 
     private void applyAspectRatio(int videoW, int videoH) {
         if (textureView == null || videoW <= 0 || videoH <= 0) return;
+        // Dynamically follow portrait vs landscape CarLife streams (e.g. 800X 720x1280 portrait)
+        int desiredOrientation = (videoH > videoW)
+                ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
+        if (getRequestedOrientation() != desiredOrientation) {
+            setRequestedOrientation(desiredOrientation);
+        }
         View root = findViewById(R.id.carlife_preview_root);
         if (root == null) return;
         int rootW = root.getWidth();
@@ -257,14 +263,6 @@ public class CarLifePreviewActivity extends Activity {
     protected void onPause() {
         super.onPause();
         releasePreviewSurface();
-    }
-
-    @Override
-    public boolean dispatchKeyEvent(KeyEvent event) {
-        if (HandlebarKeyBridge.getInstance().onKeyEvent(event)) {
-            return true;
-        }
-        return super.dispatchKeyEvent(event);
     }
 
     @Override

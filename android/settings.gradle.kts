@@ -24,5 +24,3 @@ dependencyResolutionManagement {
 
 rootProject.name = "CarPlaySiQiRelay"
 include(":app")
-include(":common")
-include(":shared")

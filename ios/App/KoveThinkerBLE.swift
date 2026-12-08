@@ -19,8 +19,10 @@ final class KoveThinkerBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
     private var pending: [Data] = []
     private var pumping = false
     private var confirmed = false
+    private var mirrorStartSent = false
     private var assembler = KoveJsonStreamAssembler()
     private var heartbeat: DispatchSourceTimer?
+    private var proactiveWakeWorkItem: DispatchWorkItem?
     private var onLog: ((String) -> Void)?
     private var onState: ((String) -> Void)?
 
@@ -35,6 +37,7 @@ final class KoveThinkerBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
             self.stopped = false
             self.byteCat = byteCat
             self.confirmed = false
+            self.mirrorStartSent = false
             self.sequence = 0
             self.pending.removeAll()
             self.assembler = KoveJsonStreamAssembler()
@@ -57,6 +60,9 @@ final class KoveThinkerBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
     private func stopOnQueue() {
         stopped = true
         confirmed = false
+        mirrorStartSent = false
+        proactiveWakeWorkItem?.cancel()
+        proactiveWakeWorkItem = nil
         heartbeat?.cancel()
         heartbeat = nil
         pending.removeAll()
@@ -75,14 +81,13 @@ final class KoveThinkerBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         guard !stopped, let central else { return }
         switch central.state {
         case .poweredOn:
-            DispatchQueue.main.async { [weak self] in
-                self?.onState?("正在扫描仪表蓝牙（请在仪表确认配对，450 Rally 需长按上键）")
-            }
+            // 非阻塞辅助唤醒：不覆盖主界面状态，避免无蓝牙权限或已直连 Wi-Fi 时干扰体验
+            log("已启动思骑蓝牙(E0FF)辅助唤醒扫描（可自动恢复退出凯越 App 后断开的仪表投屏通道）")
             central.scanForPeripherals(withServices: [Self.serviceUUID], options: nil)
         case .unauthorized:
-            log("请在系统设置允许「摩投」使用蓝牙权限，以便 450 Rally / 800X 完成仪表握手")
+            log("提示：未授予蓝牙权限，450 Rally / 800X 握手及凯越 App 退出后的蓝牙唤醒将不可用")
         case .poweredOff:
-            log("手机蓝牙未开启，450 Rally / 800X 需开启蓝牙完成仪表配对握手")
+            log("提示：手机蓝牙未开启，思骑蓝牙唤醒处于待机状态")
         default:
             break
         }
@@ -152,21 +157,35 @@ final class KoveThinkerBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
         guard !stopped, error == nil, characteristic.isNotifying else { return }
-        log("已订阅 FFE2，发送思骑 BLE 配对握手（byteCat=\(byteCat)）")
+        log("已订阅 FFE2，发送思骑 BLE 配对唤醒握手（byteCat=\(byteCat)）")
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyy-MM-dd HH:mm:ss"
         let cmds = [
             "{\"msg_id\":27,\"func\":\"PAIR\",\"act\":\"get_pairinfo\"}",
+            "{\"msg_id\":27,\"func\":\"TUC\",\"act\":\"GET\"}",
             "{\"msg_id\":13}",
             "{\"msg_id\":25,\"msg_type\":18,\"msg_source\":2,\"language\":2}",
             "{\"msg_id\":11,\"time\":\"\(df.string(from: Date()))\",\"tag\":-1}"
         ]
         cmds.forEach(enqueue)
 
+        // 若仪表此前已配对（例如刚退出官方凯越 App），部分固件不会重发 send_pairresult，
+        // 2.2 秒后自动补发投屏使能指令 (msg_type 23/21 status=1) 重新唤醒仪表回连 TCP 17818/15456！
+        proactiveWakeWorkItem?.cancel()
+        let wake = DispatchWorkItem { [weak self] in
+            guard let self, !self.stopped, !self.mirrorStartSent else { return }
+            self.mirrorStartSent = true
+            self.log("思骑 BLE 已就绪，主动下发投屏唤醒指令 (msg_type=23/21 status=1) 恢复仪表 TCP 回连")
+            self.enqueue("{\"msg_id\":25,\"msg_type\":23,\"msg_source\":2,\"status\":1}")
+            self.enqueue("{\"msg_id\":25,\"msg_type\":21,\"msg_source\":2,\"status\":1}")
+        }
+        proactiveWakeWorkItem = wake
+        queue.asyncAfter(deadline: .now() + 2.2, execute: wake)
+
         heartbeat?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 2.0, repeating: 5.0)
+        timer.schedule(deadline: .now() + 2.5, repeating: 5.0)
         timer.setEventHandler { [weak self] in
             self?.enqueue("{\"msg_id\":25,\"msg_type\":24,\"msg_source\":2,\"status\":1}")
         }
@@ -181,6 +200,9 @@ final class KoveThinkerBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
                 let res = (obj["result"] as? NSNumber)?.intValue ?? 0
                 if res == 1 && !confirmed {
                     confirmed = true
+                    mirrorStartSent = true
+                    proactiveWakeWorkItem?.cancel()
+                    proactiveWakeWorkItem = nil
                     log("思骑仪表 BLE 配对确认成功，发送投屏/导航使能指令")
                     enqueue("{\"msg_id\":25,\"msg_type\":23,\"msg_source\":2,\"status\":1}")
                     enqueue("{\"msg_id\":25,\"msg_type\":21,\"msg_source\":2,\"status\":1}")

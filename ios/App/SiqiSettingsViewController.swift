@@ -19,11 +19,9 @@ protocol SiqiSettingsDelegate: AnyObject {
     var isAutoStartOnWiFiEnabled: Bool { get set }
     var isAutoStopOnWiFiLeaveEnabled: Bool { get set }
     var currentLogLines: [String] { get }
-    var lastControllerActionText: String? { get }
 
     func applyDisplaySettingsAndRestartIfNeeded()
     func forceClusterKeyframe()
-    func triggerSimulatedKey(_ action: SiqiKeyAction)
     func showGuideSheet(from presenter: UIViewController)
     func showFirstLaunchGuide(from presenter: UIViewController, firstLaunch: Bool)
     func didUpdateWiFiPresets()
@@ -31,11 +29,11 @@ protocol SiqiSettingsDelegate: AnyObject {
 }
 
 /// Unified settings screen mirroring Android 摩投 SettingsActivity:
-/// 1) 仪表画面参数 (二级菜单切换车型仪表预设 [当前仅思骑出行/凯越450RR] + 图标大小 + 编码模式 + 外观)
-/// 2) 连接与后台模式 (锁屏保活)
+/// 1) 仪表画面参数 (二级菜单切换车型协议 + 独立自定义分辨率开关 + 图标大小 + 编码模式 + 外观)
+/// 2) 连接与自动化模式 (Wi-Fi 预设 + 自动启停 + 锁屏保活)
 /// 3) 音频与 Siri
-/// 4) 骑行与调试工具 (刷新画面 + 日志 + 5G/息屏教程 + 蓝牙手把按键模拟测试)
-/// 5) 关于与开源项目声明 (含 CarWithin / DiPlay / xcertplay / DiAuto / PlayPort / BigInt 致谢)
+/// 4) 骑行与调试工具 (刷新画面 + 诊断日志 + 教程)
+/// 5) 关于与开源项目声明
 final class SiqiSettingsViewController: UIViewController {
     weak var delegate: SiqiSettingsDelegate?
 
@@ -68,8 +66,7 @@ final class SiqiSettingsViewController: UIViewController {
     private let audioRouteLabel = SiqiStyle.makeSecondaryLabel("", size: 13)
     private let audioRoutePicker = AVRoutePickerView()
 
-    // Tools & key simulator
-    private let settingsKeyLogLabel = SiqiStyle.makeSecondaryLabel("按键监听就绪", size: 12)
+    // Tools & diagnostics
     private let diagInfoLabel = SiqiStyle.makeSecondaryLabel("", size: 12)
 
     override func viewDidLoad() {
@@ -125,6 +122,15 @@ final class SiqiSettingsViewController: UIViewController {
         contentStack.addArrangedSubview(buildCreditsCard())
     }
 
+    private static func currentVersionDisplay() -> (shortTag: String, fullLine: String) {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let short = (info["CFBundleShortVersionString"] as? String) ?? "1.1.2"
+        let build = (info["CFBundleVersion"] as? String) ?? "1"
+        let display = (info["MoTouDisplayVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tag = (display?.isEmpty == false) ? display! : "v\(short)"
+        return (tag, "当前版本：\(tag) (Build \(build))")
+    }
+
     private func buildTopBar() -> UIView {
         let backBtn = SiqiButton(title: "‹ 返回", variant: .secondary, fontSize: 14, height: 40)
         backBtn.setContentHuggingPriority(.required, for: .horizontal)
@@ -137,7 +143,11 @@ final class SiqiSettingsViewController: UIViewController {
         titleLabel.font = .systemFont(ofSize: 22, weight: .bold)
         titleLabel.textColor = SiqiStyle.textPrimary
 
-        let bar = UIStackView(arrangedSubviews: [backBtn, titleLabel, UIView()])
+        let verChip = SiqiChipView()
+        verChip.apply(text: Self.currentVersionDisplay().shortTag, color: SiqiStyle.accent)
+        verChip.setContentHuggingPriority(.required, for: .horizontal)
+
+        let bar = UIStackView(arrangedSubviews: [backBtn, titleLabel, UIView(), verChip])
         bar.axis = .horizontal
         bar.alignment = .center
         bar.spacing = 14
@@ -392,35 +402,20 @@ final class SiqiSettingsViewController: UIViewController {
             self.delegate?.showGuideSheet(from: self)
         }, for: .touchUpInside)
         card.stack.addArrangedSubview(guideBtn)
-
-        // Handlebar key simulator matching Android activity_settings.xml
-        card.stack.addArrangedSubview(spacer(4))
-        card.stack.addArrangedSubview(SiqiStyle.makeSectionTitle("蓝牙手把按键模拟测试"))
-        let btnUp = SiqiButton(title: "▲ 上", variant: .secondary, fontSize: 12, height: 40)
-        let btnDown = SiqiButton(title: "▼ 下", variant: .secondary, fontSize: 12, height: 40)
-        let btnConfirm = SiqiButton(title: "✔ 确认", variant: .secondary, fontSize: 12, height: 40)
-        let btnBack = SiqiButton(title: "↩ 返回", variant: .secondary, fontSize: 12, height: 40)
-        btnUp.addAction(UIAction { [weak self] _ in self?.simulate(.up) }, for: .touchUpInside)
-        btnDown.addAction(UIAction { [weak self] _ in self?.simulate(.down) }, for: .touchUpInside)
-        btnConfirm.addAction(UIAction { [weak self] _ in self?.simulate(.confirm) }, for: .touchUpInside)
-        btnBack.addAction(UIAction { [weak self] _ in self?.simulate(.back) }, for: .touchUpInside)
-        card.stack.addArrangedSubview(horizontalRow([btnUp, btnDown, btnConfirm, btnBack], spacing: 6))
-        card.stack.addArrangedSubview(settingsKeyLogLabel)
-
         card.stack.addArrangedSubview(diagInfoLabel)
         return card
-    }
-
-    private func simulate(_ action: SiqiKeyAction) {
-        delegate?.triggerSimulatedKey(action)
-        settingsKeyLogLabel.text = "最近触发：\(action.title)"
-        settingsKeyLogLabel.textColor = SiqiStyle.accent
     }
 
     private func buildCreditsCard() -> SiqiCardView {
         let card = SiqiCardView()
         card.stack.spacing = 10
         card.stack.addArrangedSubview(SiqiStyle.makeKicker("关于与开源项目声明"))
+
+        let versionLabel = UILabel()
+        versionLabel.text = Self.currentVersionDisplay().fullLine
+        versionLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        versionLabel.textColor = SiqiStyle.textPrimary
+        card.stack.addArrangedSubview(versionLabel)
 
         let summary = SiqiStyle.makeSecondaryLabel(
             "摩投 (iOS) 遵循原始开源协议并致敬以下开源项目：\n" +
@@ -465,9 +460,15 @@ final class SiqiSettingsViewController: UIViewController {
         rebuildBikePresetMenu()
         bikeDescLabel.text = d.selectedBikePreset.description
         koveNetworkConfigButton.isHidden = (d.selectedBikePreset.transport == .thinkerRide)
-        let netTitle = d.selectedBikePreset.transport == .easyConn
-            ? "亿联仪表直连 IP（留空或默认则自动发现）：\(d.koveTargetIP == "192.168.4.1" ? "自动发现/网关" : d.koveTargetIP)  ›"
-            : "625X / Erya 直连 IP 与端口：\(d.koveTargetIP) (\(d.eryaVideoPort)/\(d.eryaControlPort))  ›"
+        let netTitle: String
+        switch d.selectedBikePreset.transport {
+        case .easyConn:
+            netTitle = "亿联仪表直连 IP（留空或默认则自动发现）：\(d.koveTargetIP == "192.168.4.1" ? "自动发现/网关" : d.koveTargetIP)  ›"
+        case .erya:
+            netTitle = "尔雅仪表 IP 与端口：\(d.koveTargetIP) (\(d.eryaVideoPort)/\(d.eryaControlPort))  ›"
+        default:
+            netTitle = "625X 直连网关 IP：\(d.koveTargetIP) (8200)  ›"
+        }
         koveNetworkConfigButton.setTitle(netTitle, for: .normal)
 
         customResolutionSwitch.isOn = isCustom
@@ -518,20 +519,13 @@ final class SiqiSettingsViewController: UIViewController {
             wifiPresetSummaryLabel.textColor = SiqiStyle.textSecondary
         }
 
-        if let lastKey = d.lastControllerActionText {
-            settingsKeyLogLabel.text = lastKey
-            settingsKeyLogLabel.textColor = SiqiStyle.accent
-        } else {
-            settingsKeyLogLabel.text = "按键监听就绪（可点上方按钮或按蓝牙控制器测试）"
-            settingsKeyLogLabel.textColor = SiqiStyle.textSecondary
-        }
-
         updateAudioRouteLabel()
 
         var sys = utsname(); uname(&sys)
         let machine = withUnsafeBytes(of: &sys.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
         let mfi = d.isMFiIdentityLoaded ? "MFi 证书已内置" : "MFi 证书缺失"
-        diagInfoLabel.text = "设备：\(machine) · iOS \(UIDevice.current.systemVersion) · \(mfi) · 端口 17818 / 15457 / 15456"
+        let ver = Self.currentVersionDisplay().shortTag
+        diagInfoLabel.text = "版本：\(ver) · 设备：\(machine) · iOS \(UIDevice.current.systemVersion) · \(mfi)"
     }
 
     @objc private func audioRouteChanged() {
@@ -548,8 +542,8 @@ final class SiqiSettingsViewController: UIViewController {
     private func showKoveNetworkConfigAlert() {
         guard let d = delegate else { return }
         let alert = UIAlertController(
-            title: "625X / Erya 直连 IP 与端口",
-            message: "适用于凯越 625X（Yunmo TCP 8200）及官方仪表 Erya（11111/11113）；思骑仪表的凯越 450RR / 450 Rally / 800X 无需设置。",
+            title: "直连 IP 与端口配置",
+            message: "适用于凯越 450RR 曼岛二代 / 尔雅仪表（11111/11113，蓝牙引导成功后会自动填入）、凯越 625X（8200）及亿联直连；思骑仪表无需设置。",
             preferredStyle: .alert
         )
         alert.addTextField { tf in

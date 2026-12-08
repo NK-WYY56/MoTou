@@ -385,16 +385,102 @@ enum KoveYunmoProtocol {
     }
 }
 
-/// 凯越官方仪表（Erya TCP 11111/11113 JPEG 420）线协议。
+/// 凯越全系尔雅（Erya）完整投屏协议：
+/// - 支持 2026 凯越 450RR 曼岛二代（BLE 0xAAA0 引导 + 个人热点 + TCP H.264 11113/11111）
+/// - 支持全系尔雅仪表（Dash-AP / Wi-Fi Direct / BLE+热点 / H.264 / JPEG 420 & 422 / 老款 UDP 11111）
 enum KoveEryaProtocol {
     static let defaultVideoPort: UInt16 = 11111
     static let defaultControlPort: UInt16 = 11113
     static let maxPayload = 2 * 1024 * 1024
+    static let maxLongSide = 2560
 
-    struct Parameters: Equatable {
+    // Video channel function codes (header byte [3])
+    static let funcVideoData: UInt8 = 0x00
+    static let funcMirrorStart: UInt8 = 0x04
+    static let funcMirrorStop: UInt8 = 0x05
+    static let funcWidthHeight: UInt8 = 0x06
+    static let funcJpeg: UInt8 = 0x07
+    static let funcAck: UInt8 = 0x0F
+
+    // BLE 0xAAA0 GATT UUIDs (2026 450RR 曼岛2 & Erya BLE bootstrap)
+    static let bleServiceAAA0 = "0000AAA0-0000-1000-8000-00805F9B34FB"
+    static let bleCharIpAAA1 = "0000AAA1-0000-1000-8000-00805F9B34FB"
+    static let bleCharSsidAAA2 = "0000AAA2-0000-1000-8000-00805F9B34FB"
+    static let bleCharPwdAAA3 = "0000AAA3-0000-1000-8000-00805F9B34FB"
+    static let bleCharOkAAA4 = "0000AAA4-0000-1000-8000-00805F9B34FB"
+    static let bleCharMacAAA5 = "0000AAA5-0000-1000-8000-00805F9B34FB"
+    static let bleCharTcpCtrlAAA9 = "0000AAA9-0000-1000-8000-00805F9B34FB"
+    static let bleCharTcpMirrorAAAA = "0000AAAA-0000-1000-8000-00805F9B34FB"
+
+    enum NetworkMode: Equatable, Sendable {
+        case dashAP
+        case wifiDirectP2P
+        case bleBootstrap
+        case directIP
+    }
+
+    struct QrConfig: Equatable, Sendable {
+        let rawUrl: String
+        let name: String
+        let device: String
+        let ssid: String
+        let pwd: String
+        let ip: String
+        let mac: String
+        let videoPort: UInt16
+        let controlPort: UInt16
         let width: Int
         let height: Int
-        let encoding: Int
+        let mode: NetworkMode
+
+        var summary: String {
+            switch mode {
+            case .bleBootstrap:
+                return "BLE 引导模式 · 设备 \(device) (\(videoPort)/\(controlPort))"
+            case .dashAP:
+                return "仪表热点模式 · \(ssid) -> \(ip):\(videoPort)"
+            case .wifiDirectP2P:
+                return "Wi-Fi Direct · \(name) (\(videoPort)/\(controlPort))"
+            case .directIP:
+                return "直连模式 · \(ip):\(videoPort)/\(controlPort)"
+            }
+        }
+    }
+
+    struct Parameters: Equatable, Sendable {
+        let portraitWidth: Int
+        let portraitHeight: Int
+        let width: Int      // landscapeWidth
+        let height: Int     // landscapeHeight
+        let frameRate: Int
+        let bitRate: Int    // 420 / 422 -> JPEG; else H.264 kbps (e.g. 2000 -> 2 Mbps)
+
+        var encoding: Int { bitRate }
+        var isJpegMode: Bool { bitRate == 420 || bitRate == 422 }
+        var isH264Mode: Bool { !isJpegMode }
+
+        var effectiveFPS: Int {
+            if isJpegMode {
+                return max(5, min(15, frameRate > 0 ? frameRate : 15))
+            }
+            return max(15, min(60, frameRate > 0 ? frameRate : 30))
+        }
+
+        var h264BitrateBps: Int {
+            let kbps = bitRate >= 300 ? bitRate : 2000
+            return max(500_000, min(8_000_000, kbps * 1000))
+        }
+
+        var preferVbr: Bool { width == 1280 && height == 640 }
+
+        init(portraitWidth: Int = 0, portraitHeight: Int = 0, width: Int, height: Int, frameRate: Int = 30, bitRate: Int) {
+            self.portraitWidth = portraitWidth
+            self.portraitHeight = portraitHeight
+            self.width = width
+            self.height = height
+            self.frameRate = frameRate > 0 ? frameRate : 30
+            self.bitRate = bitRate
+        }
     }
 
     enum Reply {
@@ -402,9 +488,82 @@ enum KoveEryaProtocol {
         case event([String: Any])
     }
 
-    static func packet(_ function: UInt8, payload: Data = Data()) -> Data {
+    static func parseQrUrl(_ raw: String) -> QrConfig? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let query: String
+        if let qRange = trimmed.range(of: "?") {
+            query = String(trimmed[qRange.upperBound...])
+        } else {
+            query = trimmed
+        }
+        guard query.contains("=") else { return nil }
+
+        var name = ""
+        var device = ""
+        var ssid = ""
+        var pwd = ""
+        var ip = ""
+        var mac = ""
+        var port1 = defaultVideoPort
+        var port2 = defaultControlPort
+        var w = 0
+        var h = 0
+
+        for pair in query.split(separator: "&") {
+            guard let eq = pair.firstIndex(of: "=") else { continue }
+            let k = pair[..<eq].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let rawVal = String(pair[pair.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let v = rawVal.removingPercentEncoding ?? rawVal
+            switch k {
+            case "name": name = v
+            case "device": device = v
+            case "ssid": ssid = v
+            case "pwd", "password": pwd = v
+            case "ip": ip = v
+            case "mac": mac = v
+            case "port1":
+                if let p = Int(v), (1...65535).contains(p) { port1 = UInt16(p) }
+            case "port2":
+                if let p = Int(v), (1...65535).contains(p) { port2 = UInt16(p) }
+            case "w", "width":
+                if let n = Int(v), n > 0 { w = n }
+            case "h", "height":
+                if let n = Int(v), n > 0 { h = n }
+            default:
+                break
+            }
+        }
+        guard !name.isEmpty || !device.isEmpty || !ssid.isEmpty || !ip.isEmpty else { return nil }
+
+        let mode: NetworkMode
+        if name.caseInsensitiveCompare("AP") == .orderedSame {
+            mode = .dashAP
+        } else if !name.isEmpty {
+            mode = .wifiDirectP2P
+        } else if !device.isEmpty {
+            mode = .bleBootstrap
+        } else if !ssid.isEmpty {
+            mode = .dashAP
+        } else {
+            mode = .directIP
+        }
+        return QrConfig(
+            rawUrl: trimmed, name: name, device: device, ssid: ssid, pwd: pwd,
+            ip: ip, mac: mac, videoPort: port1, controlPort: port2, width: w, height: h, mode: mode
+        )
+    }
+
+    static func packet(_ function: UInt8, field45: UInt16 = 0, field67: UInt16 = 0, payload: Data = Data()) -> Data {
         precondition(payload.count <= maxPayload)
-        var data = Data([0xAA, 0xBB, 0xCC, function, 0, 0, 0, 0])
+        var data = Data(capacity: 12 + payload.count)
+        data.append(contentsOf: [
+            0xAA, 0xBB, 0xCC, function,
+            UInt8(truncatingIfNeeded: field45),
+            UInt8(truncatingIfNeeded: field45 >> 8),
+            UInt8(truncatingIfNeeded: field67),
+            UInt8(truncatingIfNeeded: field67 >> 8)
+        ])
         appendLE(UInt32(payload.count), to: &data)
         data.append(payload)
         return data
@@ -416,10 +575,11 @@ enum KoveEryaProtocol {
         }
     }
 
-    static func start(width: Int = 640, height: Int = 480) -> Data {
-        let shortSide = min(width, height)
-        let longSide = max(width, height)
-        return packet(4, payload: Data([
+    /// func=0x04 MIRROR_START (16 bytes): shortSide (even), longSide (<=2560, even).
+    static func start(width: Int = 640, height: Int = 352) -> Data {
+        let shortSide = max(16, min(width, height) & ~1)
+        let longSide = max(shortSide, min(maxLongSide, max(width, height) & ~1))
+        return packet(funcMirrorStart, payload: Data([
             UInt8(truncatingIfNeeded: shortSide),
             UInt8(truncatingIfNeeded: shortSide >> 8),
             UInt8(truncatingIfNeeded: longSide),
@@ -427,33 +587,160 @@ enum KoveEryaProtocol {
         ]))
     }
 
+    /// func=0x05 MIRROR_STOP (12 bytes, empty payload).
+    static func stop() -> Data {
+        packet(funcMirrorStop)
+    }
+
+    /// func=0x06 WIDTH_HEIGHT / 2-second heartbeat (16 bytes).
+    static func heartbeat(width: Int, height: Int) -> Data {
+        let w = max(16, width & ~1)
+        let h = max(16, height & ~1)
+        return packet(funcWidthHeight, payload: Data([
+            UInt8(truncatingIfNeeded: w),
+            UInt8(truncatingIfNeeded: w >> 8),
+            UInt8(truncatingIfNeeded: h),
+            UInt8(truncatingIfNeeded: h >> 8)
+        ]))
+    }
+
+    /// Exact 16-bit checksum verified 211/211 frames on 2026 Kove 450RR 曼岛2:
+    /// computed strictly over raw Annex-B NALU bytes (excluding the 4-byte timestamp!).
+    static func calculateChecksum16Fast(_ nalu: Data) -> UInt16 {
+        var sum: UInt64 = 0
+        nalu.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            let n = bytes.count
+            var i = 0
+            while i + 3 < n {
+                let word = UInt64(bytes[i])
+                    | (UInt64(bytes[i + 1]) << 8)
+                    | (UInt64(bytes[i + 2]) << 16)
+                    | (UInt64(bytes[i + 3]) << 24)
+                sum &+= word
+                i += 4
+            }
+            while i < n {
+                sum &+= UInt64(bytes[i])
+                i += 1
+            }
+        }
+        return UInt16(truncatingIfNeeded: ((sum & 0xFFFF) + (sum >> 16)) & 0xFFFF)
+    }
+
+    /// func=0x00 H.264 NALU packet (12B header + 4B LE timestampMs + raw Annex-B NALU).
+    static func h264Nalu(_ annexBNalu: Data, videoIndex: UInt16, timestampMs: UInt32) throws -> Data {
+        guard annexBNalu.count > 4, annexBNalu.count <= maxPayload - 4 else {
+            throw KoveProtocolError.protocolFailure("Erya H.264 NALU 长度异常")
+        }
+        let cksum = calculateChecksum16Fast(annexBNalu)
+        var body = Data(capacity: 4 + annexBNalu.count)
+        appendLE(timestampMs, to: &body)
+        body.append(annexBNalu)
+        return packet(funcVideoData, field45: videoIndex, field67: cksum, payload: body)
+    }
+
+    /// Splits an Annex-B buffer into individual NALUs, each normalized to 4-byte `00 00 00 01` start code.
+    static func splitAnnexBNalus(_ data: Data) -> [Data] {
+        let bytes = [UInt8](data)
+        let n = bytes.count
+        guard n >= 4 else { return [] }
+        var result: [Data] = []
+        var i = 0
+        var bodyStart: Int? = nil
+
+        func appendUnit(_ start: Int, _ end: Int) {
+            guard end > start else { return }
+            var unit = Data(capacity: 4 + (end - start))
+            unit.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+            unit.append(contentsOf: bytes[start..<end])
+            result.append(unit)
+        }
+
+        while i < n {
+            var scLen = 0
+            if i + 3 < n && bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
+                scLen = 4
+            } else if i + 2 < n && bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1 {
+                scLen = 3
+            }
+            if scLen > 0 {
+                if let start = bodyStart {
+                    appendUnit(start, i)
+                }
+                i += scLen
+                bodyStart = i
+            } else {
+                i += 1
+            }
+        }
+        if let start = bodyStart {
+            appendUnit(start, n)
+        }
+        return result
+    }
+
+    static func naluType(_ annexBNalu: Data) -> UInt8? {
+        guard annexBNalu.count >= 5 else { return nil }
+        let b0 = annexBNalu[annexBNalu.startIndex]
+        let b1 = annexBNalu[annexBNalu.startIndex + 1]
+        let b2 = annexBNalu[annexBNalu.startIndex + 2]
+        let b3 = annexBNalu[annexBNalu.startIndex + 3]
+        if b0 == 0 && b1 == 0 && b2 == 0 && b3 == 1 {
+            return annexBNalu[annexBNalu.startIndex + 4] & 0x1F
+        }
+        if b0 == 0 && b1 == 0 && b2 == 1 {
+            return b3 & 0x1F
+        }
+        return nil
+    }
+
+    /// func=0x07 JPEG single frame packet.
     static func jpeg(_ jpeg: Data, milliseconds: UInt32) throws -> Data {
         guard !jpeg.isEmpty, jpeg.count <= maxPayload - 4 else {
             throw KoveProtocolError.protocolFailure("Erya JPEG 长度异常")
         }
-        var body = Data()
+        var body = Data(capacity: 4 + jpeg.count)
         appendLE(milliseconds, to: &body)
         body.append(jpeg)
-        return packet(7, payload: body)
+        return packet(funcJpeg, payload: body)
+    }
+
+    static func parseOkReplyBody(_ b: [UInt8]) throws -> Parameters {
+        guard b.count >= 11 else {
+            throw KoveProtocolError.protocolFailure("Erya OK 响应长度不足")
+        }
+        func u16(_ i: Int) -> Int { Int(b[i]) | (Int(b[i + 1]) << 8) }
+        let pW = (u16(0) + 1) & ~1
+        let pH = (u16(2) + 1) & ~1
+        let lW = (u16(4) + 1) & ~1
+        let lH = (u16(6) + 1) & ~1
+        let fps = Int(b[8])
+        let bitRate = u16(9)
+        guard (16...2560).contains(lW), (16...2560).contains(lH), lW * lH <= 4_194_304 else {
+            throw KoveProtocolError.protocolFailure("Erya 仪表尺寸异常 \(lW)x\(lH)")
+        }
+        return Parameters(
+            portraitWidth: pW,
+            portraitHeight: pH,
+            width: lW,
+            height: lH,
+            frameRate: fps > 0 ? fps : 30,
+            bitRate: bitRate
+        )
     }
 
     static func read(_ read: (Int) throws -> Data) throws -> Reply {
         let prefix = [UInt8](try read(2))
         if prefix == [0x4F, 0x4B] { // "OK"
             let b = [UInt8](try read(11))
-            func u16(_ i: Int) -> Int { Int(b[i]) | (Int(b[i + 1]) << 8) }
-            let w = (u16(4) + 1) & ~1
-            let h = (u16(6) + 1) & ~1
-            guard (16...2560).contains(w), (16...2560).contains(h), w * h <= 4_194_304 else {
-                throw KoveProtocolError.protocolFailure("Erya 仪表尺寸异常")
-            }
-            return .parameters(Parameters(width: w, height: h, encoding: u16(9)))
+            return .parameters(try parseOkReplyBody(b))
         }
         guard prefix == [0xAA, 0xBB] else {
             throw KoveProtocolError.protocolFailure("Erya 响应帧头不匹配")
         }
         let header = [UInt8](try read(10))
-        guard header[0] == 0xCC, header[1] == 0x0F else {
+        guard header[0] == 0xCC, header[1] == funcAck else {
             throw KoveProtocolError.protocolFailure("Erya 响应功能码不匹配")
         }
         let length = (0..<4).reduce(UInt32(0)) { $0 | (UInt32(header[6 + $1]) << (8 * $1)) }
@@ -465,6 +752,26 @@ enum KoveEryaProtocol {
             throw KoveProtocolError.protocolFailure("Erya 响应 JSON 异常")
         }
         return .event(json)
+    }
+
+    static func parseDatagramReply(_ data: Data) throws -> Reply {
+        let b = [UInt8](data)
+        guard b.count >= 12 else {
+            throw KoveProtocolError.protocolFailure("Erya UDP 响应过短")
+        }
+        if b[0] == 0x4F && b[1] == 0x4B && b.count >= 13 {
+            return .parameters(try parseOkReplyBody(Array(b[2..<13])))
+        }
+        if b[0] == 0xAA && b[1] == 0xBB && b[2] == 0xCC && b[3] == funcAck {
+            let len = (0..<4).reduce(UInt32(0)) { $0 | (UInt32(b[8 + $1]) << (8 * $1)) }
+            if len > 0 && len <= 4096 && 12 + Int(len) <= b.count {
+                let slice = Data(b[12..<(12 + Int(len))])
+                if let json = try JSONSerialization.jsonObject(with: slice) as? [String: Any] {
+                    return .event(json)
+                }
+            }
+        }
+        throw KoveProtocolError.protocolFailure("Erya UDP 未知响应")
     }
 
     static func readControl(_ read: (Int) throws -> Data) throws -> [String: Any] {
@@ -488,6 +795,19 @@ enum KoveEryaProtocol {
             throw KoveProtocolError.protocolFailure("Erya 控制 JSON 异常")
         }
         return json
+    }
+
+    static func encodeControlFrame(json: String, extra: Data = Data()) -> Data {
+        let jb = Data(json.utf8)
+        var out = Data(capacity: 10 + jb.count + extra.count)
+        out.append(contentsOf: [0x45, 0x59])
+        var jLen = UInt32(jb.count).bigEndian
+        var eLen = UInt32(extra.count).bigEndian
+        withUnsafeBytes(of: &jLen) { out.append(contentsOf: $0) }
+        withUnsafeBytes(of: &eLen) { out.append(contentsOf: $0) }
+        out.append(jb)
+        out.append(extra)
+        return out
     }
 }
 
@@ -991,26 +1311,71 @@ final class KoveYunmoConnection: KoveJpegTransportConnection, @unchecked Sendabl
     }
 }
 
-/// 凯越官方仪表（Erya TCP 11111/11113 JPEG 420）连接与发送调度。
+/// 凯越全系尔雅（Erya）双模统一连接器：
+/// - 同时支持 **H.264（2026 450RR 曼岛二代等，bitRate != 420 && != 422）** 与 **JPEG 420 / 422**；
+/// - 同时支持 **TCP 控制 11113 + TCP 视频 11111** 与 **老款 UDP 11111**；
+/// - H.264 每 NALU 独立封包（单调递增 `videoIndex` + `calculateChecksum16Fast`），首帧后启用每 2s `0x06` 心跳（绕过队列直发），
+///   收到 `0x0F timestamp` 延迟 >2000ms 时立即清队列、丢弃非关键帧并请求 IDR。
 final class KoveEryaConnection: KoveJpegTransportConnection, @unchecked Sendable {
+    private struct QueuedNalu {
+        let nalu: Data
+        let naluType: UInt8
+    }
+
     private let lock = NSLock()
-    private let sendQueue = DispatchQueue(label: "MoTou.erya.send", qos: .userInitiated)
+    private let videoWriteLock = NSLock()
+    private let h264Cond = NSCondition()
+    private let wakeCond = NSCondition()
+    private let jpegSendQueue = DispatchQueue(label: "MoTou.erya.jpegSend", qos: .userInitiated)
+    private let maxH264QueuePackets = 48
+
     private var running = false
     private var connected = false
+    private var h264Mode = true
+    private var preferVbr = false
+    private var streamPaused = false
+    private var sendHeartEnabled = true
+    private var waitingForKeyFrameAfterLag = false
+    private var firstVideoFrameSent = false
+
+    private var configuredIP = ""
+    private var configuredVideoPort: UInt16 = KoveEryaProtocol.defaultVideoPort
+    private var configuredControlPort: UInt16 = KoveEryaProtocol.defaultControlPort
+    private var configuredUseTcpControl = true
+    private var configuredUseTcpVideo = true
+
     private var controlSocket: KoveTCPSocket?
     private var videoSocket: KoveTCPSocket?
+    private var videoUdpFD: Int32 = -1
+    private var videoUdpAddr = sockaddr_in()
+
     private var width = 640
-    private var height = 480
+    private var height = 352
+    private var targetFPS = 30
+    private var h264BitrateBps = 2_000_000
     private var permit = false
+    private var videoIndex: UInt16 = 0
     private var beganUptime = ProcessInfo.processInfo.systemUptime
     private var lastReplyUptime = ProcessInfo.processInfo.systemUptime
     private var sentFrames: Int64 = 0
     private var sentBytes: Int64 = 0
+
+    private var h264Queue: [QueuedNalu] = []
+    private var cachedSps: Data?
+    private var cachedPps: Data?
+    private var heartbeatTimer: DispatchSourceTimer?
+
     private var readyHandler: (() -> Void)?
+    private var needKeyframeHandler: (() -> Void)?
 
     var onReadyForNextFrame: (() -> Void)? {
         get { lock.lock(); defer { lock.unlock() }; return readyHandler }
         set { lock.lock(); readyHandler = newValue; lock.unlock() }
+    }
+
+    var onNeedKeyframe: (() -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return needKeyframeHandler }
+        set { lock.lock(); needKeyframeHandler = newValue; lock.unlock() }
     }
 
     var isConnected: Bool {
@@ -1018,9 +1383,14 @@ final class KoveEryaConnection: KoveJpegTransportConnection, @unchecked Sendable
         return running && connected
     }
 
+    var isH264Mode: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return h264Mode
+    }
+
     var canSendNextFrame: Bool {
         lock.lock(); defer { lock.unlock() }
-        return running && connected && videoSocket != nil && permit
+        return running && connected && !h264Mode && !streamPaused && (videoSocket != nil || videoUdpFD >= 0) && permit
     }
 
     var negotiatedSize: (width: Int, height: Int) {
@@ -1028,13 +1398,35 @@ final class KoveEryaConnection: KoveJpegTransportConnection, @unchecked Sendable
         return (width, height)
     }
 
+    func hintEndpoint(
+        ip: String,
+        videoPort: UInt16? = nil,
+        controlPort: UInt16? = nil,
+        useTcpControl: Bool? = nil,
+        useTcpVideo: Bool? = nil
+    ) {
+        let clean = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        lock.lock()
+        if !clean.isEmpty { configuredIP = clean }
+        if let vp = videoPort, vp > 0 { configuredVideoPort = vp }
+        if let cp = controlPort, cp > 0 { configuredControlPort = cp }
+        if let tc = useTcpControl { configuredUseTcpControl = tc }
+        if let tv = useTcpVideo { configuredUseTcpVideo = tv }
+        lock.unlock()
+        wakeCond.lock()
+        wakeCond.broadcast()
+        wakeCond.unlock()
+    }
+
     func start(
         targetIP: String,
         videoPort: UInt16 = KoveEryaProtocol.defaultVideoPort,
         controlPort: UInt16 = KoveEryaProtocol.defaultControlPort,
+        useTcpControl: Bool = true,
+        useTcpVideo: Bool = true,
         requestWidth: Int = 640,
-        requestHeight: Int = 480,
-        onConnected: @escaping (Int, Int, Int, String) -> Void,
+        requestHeight: Int = 352,
+        onConnected: @escaping (KoveEryaProtocol.Parameters, String) -> Void,
         onDisconnected: @escaping (String) -> Void,
         onStatus: @escaping (String) -> Void,
         onLog: @escaping (String) -> Void,
@@ -1044,15 +1436,17 @@ final class KoveEryaConnection: KoveJpegTransportConnection, @unchecked Sendable
         lock.lock()
         running = true
         connected = false
+        configuredIP = targetIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        configuredVideoPort = videoPort > 0 ? videoPort : KoveEryaProtocol.defaultVideoPort
+        configuredControlPort = controlPort > 0 ? controlPort : KoveEryaProtocol.defaultControlPort
+        configuredUseTcpControl = useTcpControl
+        configuredUseTcpVideo = useTcpVideo
         width = requestWidth
         height = requestHeight
         lock.unlock()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.workerLoop(
-                targetIP: targetIP,
-                videoPort: videoPort,
-                controlPort: controlPort,
                 requestWidth: requestWidth,
                 requestHeight: requestHeight,
                 onConnected: onConnected,
@@ -1064,49 +1458,110 @@ final class KoveEryaConnection: KoveJpegTransportConnection, @unchecked Sendable
         }
     }
 
+    func sendH264(_ annexB: Data, isKeyframe: Bool) {
+        guard annexB.count > 4 else { return }
+        lock.lock()
+        let activeH264 = running && connected && h264Mode && !streamPaused
+        lock.unlock()
+        guard activeH264 else { return }
+
+        let nalus = KoveEryaProtocol.splitAnnexBNalus(annexB)
+        guard !nalus.isEmpty else { return }
+
+        var triggerNeedKeyframe = false
+        h264Cond.lock()
+        var hasIdr = isKeyframe
+        var incomingHasSps = false
+        var incomingHasPps = false
+        for nalu in nalus {
+            if let nt = KoveEryaProtocol.naluType(nalu) {
+                if nt == 7 { cachedSps = nalu; incomingHasSps = true }
+                else if nt == 8 { cachedPps = nalu; incomingHasPps = true }
+                else if nt == 5 { hasIdr = true }
+            }
+        }
+
+        if waitingForKeyFrameAfterLag {
+            if !hasIdr {
+                h264Cond.unlock()
+                return // Drop non-IDR delta frames after >2s lag until fresh IDR arrives
+            }
+            waitingForKeyFrameAfterLag = false
+            h264Queue.removeAll(keepingCapacity: true)
+            if !incomingHasSps, let sps = cachedSps { h264Queue.append(QueuedNalu(nalu: sps, naluType: 7)) }
+            if !incomingHasPps, let pps = cachedPps { h264Queue.append(QueuedNalu(nalu: pps, naluType: 8)) }
+        } else if hasIdr && h264Queue.count > 8 {
+            h264Queue.removeAll(keepingCapacity: true)
+        }
+
+        for nalu in nalus {
+            if h264Queue.count >= maxH264QueuePackets {
+                h264Queue.removeAll(keepingCapacity: true)
+                waitingForKeyFrameAfterLag = true
+                triggerNeedKeyframe = true
+                break
+            }
+            let nt = KoveEryaProtocol.naluType(nalu) ?? 0
+            h264Queue.append(QueuedNalu(nalu: nalu, naluType: nt))
+        }
+        h264Cond.broadcast()
+        h264Cond.unlock()
+
+        if triggerNeedKeyframe {
+            onNeedKeyframe?()
+        }
+    }
+
     func sendJPEG(_ jpeg: Data) {
-        let sock: KoveTCPSocket
         let elapsedMs: UInt32
         lock.lock()
-        guard running, connected, permit, let v = videoSocket else {
+        guard running, connected, !h264Mode, !streamPaused, permit,
+              (videoSocket != nil || videoUdpFD >= 0) else {
             lock.unlock()
             return
         }
         permit = false
         elapsedMs = UInt32(truncatingIfNeeded: UInt64(max(0, ProcessInfo.processInfo.systemUptime - beganUptime) * 1000))
-        sock = v
         lock.unlock()
 
-        sendQueue.async { [weak self] in
+        jpegSendQueue.async { [weak self] in
             guard let self else { return }
             do {
                 let packet = try KoveEryaProtocol.jpeg(jpeg, milliseconds: elapsedMs)
-                try sock.writeAll(packet)
+                try self.writeVideoRaw(packet)
                 self.lock.lock()
                 self.sentFrames += 1
                 self.sentBytes += Int64(jpeg.count)
                 self.lock.unlock()
+                self.armHeartbeatOnFirstFrame()
             } catch {
-                sock.close()
+                self.closeTransportSockets()
             }
         }
     }
 
     func stop() {
         lock.lock()
+        let wasConnected = connected
         running = false
         connected = false
         permit = false
-        let c = controlSocket
-        let v = videoSocket
-        controlSocket = nil
-        videoSocket = nil
         lock.unlock()
-        if let v {
-            try? v.writeAll(KoveEryaProtocol.packet(5), timeoutSeconds: 0.15)
-            v.close()
+
+        cancelHeartbeatTimer()
+        if wasConnected {
+            try? writeVideoRaw(KoveEryaProtocol.stop(), timeoutSeconds: 0.15)
         }
-        c?.close()
+        closeTransportSockets()
+
+        h264Cond.lock()
+        h264Queue.removeAll()
+        h264Cond.broadcast()
+        h264Cond.unlock()
+
+        wakeCond.lock()
+        wakeCond.broadcast()
+        wakeCond.unlock()
     }
 
     private func isRunning() -> Bool {
@@ -1114,121 +1569,312 @@ final class KoveEryaConnection: KoveJpegTransportConnection, @unchecked Sendable
         return running
     }
 
+    private func writeVideoRaw(_ data: Data, timeoutSeconds: TimeInterval = 3.0) throws {
+        videoWriteLock.lock()
+        defer { videoWriteLock.unlock() }
+        lock.lock()
+        let tcp = videoSocket
+        let udp = videoUdpFD
+        var addr = videoUdpAddr
+        lock.unlock()
+
+        if let tcp {
+            try tcp.writeAll(data, timeoutSeconds: timeoutSeconds)
+            return
+        }
+        if udp >= 0 {
+            let rc: Int = data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return -1 }
+                return withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.sendto(udp, base, data.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+            if rc < 0 {
+                throw KoveProtocolError.system("UDP sendto", errno)
+            }
+            return
+        }
+        throw KoveProtocolError.closed
+    }
+
+    private func closeTransportSockets() {
+        lock.lock()
+        let c = controlSocket
+        let v = videoSocket
+        let u = videoUdpFD
+        controlSocket = nil
+        videoSocket = nil
+        videoUdpFD = -1
+        lock.unlock()
+        v?.close()
+        c?.close()
+        if u >= 0 {
+            _ = Darwin.close(u)
+        }
+    }
+
+    private func armHeartbeatOnFirstFrame() {
+        lock.lock()
+        if firstVideoFrameSent || !running || !connected {
+            lock.unlock()
+            return
+        }
+        firstVideoFrameSent = true
+        lock.unlock()
+
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 2.0, repeating: 2.0)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let shouldSend = self.running && self.connected && self.sendHeartEnabled
+            let w = self.width
+            let h = self.height
+            self.lock.unlock()
+            guard shouldSend else { return }
+            try? self.writeVideoRaw(KoveEryaProtocol.heartbeat(width: w, height: h), timeoutSeconds: 1.0)
+        }
+        lock.lock()
+        heartbeatTimer?.cancel()
+        heartbeatTimer = timer
+        lock.unlock()
+        timer.resume()
+    }
+
+    private func cancelHeartbeatTimer() {
+        lock.lock()
+        let t = heartbeatTimer
+        heartbeatTimer = nil
+        lock.unlock()
+        t?.cancel()
+    }
+
     private func workerLoop(
-        targetIP: String,
-        videoPort: UInt16,
-        controlPort: UInt16,
         requestWidth: Int,
         requestHeight: Int,
-        onConnected: @escaping (Int, Int, Int, String) -> Void,
+        onConnected: @escaping (KoveEryaProtocol.Parameters, String) -> Void,
         onDisconnected: @escaping (String) -> Void,
         onStatus: @escaping (String) -> Void,
         onLog: @escaping (String) -> Void,
         onStats: @escaping (Int64, Int64) -> Void
     ) {
         while isRunning() {
-            var cSock: KoveTCPSocket?
-            var vSock: KoveTCPSocket?
+            lock.lock()
+            let targetIP = configuredIP
+            let vPort = configuredVideoPort
+            let cPort = configuredControlPort
+            let useCtrl = configuredUseTcpControl
+            let useTcpVid = configuredUseTcpVideo
+            lock.unlock()
+
+            if targetIP.isEmpty {
+                onStatus("等待凯越尔雅仪表 IP（请先蓝牙引导或扫码/设置 IP）")
+                wakeCond.lock()
+                _ = wakeCond.wait(until: Date().addingTimeInterval(1.5))
+                wakeCond.unlock()
+                continue
+            }
+
             do {
-                onStatus("正在连接 Erya (\(targetIP):\(videoPort)/\(controlPort))")
-                let c = try KoveTCPSocket.connect(host: targetIP, port: controlPort, timeoutSeconds: 4)
-                cSock = c
-                let v = try KoveTCPSocket.connect(host: targetIP, port: videoPort, timeoutSeconds: 4)
-                vSock = v
+                onStatus("正在连接凯越尔雅仪表 \(targetIP):\(vPort)\(useCtrl ? "/\(cPort)" : "")...")
+                onLog("Erya 发起连接 \(targetIP) vPort=\(vPort) cPort=\(cPort) tcpCtrl=\(useCtrl) tcpVid=\(useTcpVid)")
+
+                // 1. Control TCP connects FIRST when enabled
+                var cSock: KoveTCPSocket? = nil
+                if useCtrl {
+                    cSock = try KoveTCPSocket.connect(host: targetIP, port: cPort, timeoutSeconds: 4)
+                }
+
+                // 2. Video TCP or legacy UDP
+                var vSock: KoveTCPSocket? = nil
+                var udpFD: Int32 = -1
+                var udpAddr = sockaddr_in()
+                if useTcpVid {
+                    vSock = try KoveTCPSocket.connect(host: targetIP, port: vPort, timeoutSeconds: 4)
+                } else {
+                    udpFD = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+                    guard udpFD >= 0 else {
+                        cSock?.close()
+                        throw KoveProtocolError.system("UDP socket", errno)
+                    }
+                    udpAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                    udpAddr.sin_family = sa_family_t(AF_INET)
+                    udpAddr.sin_port = vPort.bigEndian
+                    guard inet_pton(AF_INET, targetIP, &udpAddr.sin_addr) == 1 else {
+                        _ = Darwin.close(udpFD)
+                        cSock?.close()
+                        throw KoveProtocolError.protocolFailure("无效 IPv4: \(targetIP)")
+                    }
+                }
 
                 lock.lock()
                 guard running else {
                     lock.unlock()
-                    v.close()
-                    c.close()
+                    vSock?.close()
+                    cSock?.close()
+                    if udpFD >= 0 { _ = Darwin.close(udpFD) }
                     return
                 }
-                controlSocket = c
-                videoSocket = v
+                controlSocket = cSock
+                videoSocket = vSock
+                videoUdpFD = udpFD
+                videoUdpAddr = udpAddr
                 connected = false
                 permit = false
+                streamPaused = false
+                sendHeartEnabled = true
+                firstVideoFrameSent = false
+                videoIndex = 0
                 beganUptime = ProcessInfo.processInfo.systemUptime
                 lastReplyUptime = beganUptime
                 sentFrames = 0
                 sentBytes = 0
                 lock.unlock()
 
-                onLog("Erya 控制(\(controlPort))与视频(\(videoPort))已连接，等待 OK 参数")
+                h264Cond.lock()
+                h264Queue.removeAll()
+                waitingForKeyFrameAfterLag = false
+                cachedSps = nil
+                cachedPps = nil
+                h264Cond.unlock()
+
                 let cond = NSCondition()
                 var readerErr: Error?
                 var readerDone = false
-                var params: KoveEryaProtocol.Parameters?
+                var okParams: KoveEryaProtocol.Parameters?
 
-                DispatchQueue.global(qos: .utility).async { [weak self] in
-                    guard let self else { return }
-                    do {
+                // 3. Control reader (idle read timeout & unknown fun MUST NOT disconnect video!)
+                if let c = cSock {
+                    DispatchQueue.global(qos: .utility).async { [weak self] in
+                        guard let self else { return }
                         while self.isRunning() {
-                            let event = try KoveEryaProtocol.readControl { try c.readExact($0, timeoutSeconds: 15) }
-                            if let fun = event["fun"] as? String {
-                                if ["mirrorControl", "closeHeart", "funSwitch", "active"].contains(fun) {
-                                    onLog("Erya control event=\(fun)")
+                            do {
+                                let event = try KoveEryaProtocol.readControl { try c.readExact($0, timeoutSeconds: 5) }
+                                let fun = event["fun"] as? String ?? ""
+                                let typeStr = event["type"].map { "\($0)" } ?? ""
+                                onLog("Erya 控制事件 fun=\(fun) type=\(typeStr)")
+                                if fun == "mirrorControl" {
+                                    if typeStr == "1" {
+                                        self.lock.lock(); self.streamPaused = false; self.lock.unlock()
+                                        self.h264Cond.lock(); self.waitingForKeyFrameAfterLag = false; self.h264Cond.unlock()
+                                        self.onNeedKeyframe?()
+                                    } else {
+                                        self.lock.lock(); self.streamPaused = true; self.lock.unlock()
+                                        if typeStr == "0" {
+                                            cond.lock()
+                                            if readerErr == nil { readerErr = KoveProtocolError.protocolFailure("Erya 仪表请求停止投屏") }
+                                            cond.broadcast()
+                                            cond.unlock()
+                                            self.closeTransportSockets()
+                                            break
+                                        }
+                                    }
+                                } else if fun == "closeHeart" {
+                                    self.lock.lock()
+                                    self.sendHeartEnabled = (typeStr != "1")
+                                    self.lock.unlock()
+                                    onLog("Erya 心跳开关更新 isSendHeart=\(typeStr != "1")")
                                 }
-                                if fun == "mirrorControl", String(describing: event["type"] ?? "") == "0" {
-                                    throw KoveProtocolError.protocolFailure("Erya 仪表请求停止投屏")
-                                }
-                            }
-                        }
-                    } catch {
-                        // Control idle or EOF; only abort on explicit error if video not dead already
-                        if error is KoveProtocolError {
-                            if case KoveProtocolError.timeout = error {
-                                // Idle control channel is normal
-                            } else {
-                                cond.lock()
-                                if readerErr == nil { readerErr = error }
-                                cond.broadcast()
-                                cond.unlock()
+                                // light / funSwitch / info / carType / resetWifi / unknown -> log only
+                            } catch KoveProtocolError.timeout {
+                                // Idle control timeout MUST NOT drop video!
+                                continue
+                            } catch {
+                                onLog("Erya 控制通道结束：\(error.localizedDescription)")
+                                break
                             }
                         }
                     }
                 }
 
+                // 4. Video reader (TCP or UDP)
+                let handleReply: (KoveEryaProtocol.Reply) -> Bool = { [weak self] reply in
+                    guard let self else { return true }
+                    let now = ProcessInfo.processInfo.systemUptime
+                    var notifyReady = false
+                    var triggerLagKeyframe = false
+                    var statsPair: (Int64, Int64)? = nil
+
+                    cond.lock()
+                    self.lock.lock()
+                    self.lastReplyUptime = now
+                    switch reply {
+                    case .parameters(let p):
+                        okParams = p
+                        self.width = p.width
+                        self.height = p.height
+                        self.targetFPS = p.effectiveFPS
+                        self.h264BitrateBps = p.h264BitrateBps
+                        self.h264Mode = p.isH264Mode
+                        self.preferVbr = p.preferVbr
+                    case .event(let json):
+                        if json["ack"] != nil {
+                            self.permit = true
+                            notifyReady = true
+                        }
+                        if self.h264Mode, let rawTs = json["timestamp"] {
+                            let carMs: Double?
+                            if let num = rawTs as? NSNumber { carMs = num.doubleValue }
+                            else if let str = rawTs as? String { carMs = Double(str) }
+                            else { carMs = nil }
+                            if let carMs, carMs >= 0 {
+                                let phoneMs = max(0, (now - self.beganUptime) * 1000.0)
+                                if abs(phoneMs - carMs) > 2000.0 {
+                                    onLog(String(format: "Erya 延迟堆积 |phone=%.0f - car=%.0f| > 2000ms，清队列并请求 IDR", phoneMs, carMs))
+                                    triggerLagKeyframe = true
+                                }
+                            }
+                        }
+                        statsPair = (self.sentFrames, self.sentBytes)
+                    }
+                    self.lock.unlock()
+                    cond.broadcast()
+                    let shouldStop = readerErr != nil
+                    cond.unlock()
+
+                    if triggerLagKeyframe {
+                        self.h264Cond.lock()
+                        self.h264Queue.removeAll(keepingCapacity: true)
+                        self.waitingForKeyFrameAfterLag = true
+                        self.h264Cond.unlock()
+                        self.onNeedKeyframe?()
+                    }
+                    if let s = statsPair { onStats(s.0, s.1) }
+                    if notifyReady { self.onReadyForNextFrame?() }
+                    return shouldStop
+                }
+
+                let readerVideoSocket = vSock
+                let readerUdpFD = udpFD
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     guard let self else { return }
                     do {
-                        while self.isRunning() {
-                            let reply = try KoveEryaProtocol.read { try v.readExact($0, timeoutSeconds: 15) }
-                            var notifyReady = false
-                            cond.lock()
-                            switch reply {
-                            case .parameters(let p):
-                                if p.encoding != 420 {
-                                    readerErr = KoveProtocolError.protocolFailure("Erya 暂仅支持 JPEG 420 (编码=\(p.encoding))")
-                                } else {
-                                    params = p
-                                    self.lock.lock()
-                                    self.width = p.width
-                                    self.height = p.height
-                                    self.lock.unlock()
+                        if let v = readerVideoSocket {
+                            while self.isRunning() {
+                                let reply = try KoveEryaProtocol.read { try v.readExact($0, timeoutSeconds: 15) }
+                                if handleReply(reply) { break }
+                            }
+                        } else if readerUdpFD >= 0 {
+                            var buf = [UInt8](repeating: 0, count: 4096)
+                            while self.isRunning() {
+                                var pfd = pollfd(fd: readerUdpFD, events: Int16(POLLIN), revents: 0)
+                                let ready = Darwin.poll(&pfd, 1, 1000)
+                                if ready == 0 { continue }
+                                if ready < 0 {
+                                    if errno == EINTR { continue }
+                                    throw KoveProtocolError.system("UDP poll", errno)
                                 }
-                            case .event(let json):
-                                let hasAck = json["ack"] != nil
-                                let hasVer = json["ver"] != nil
-                                if hasAck || hasVer {
-                                    self.lock.lock()
-                                    if hasAck {
-                                        self.permit = true
-                                        notifyReady = true
+                                let n = Darwin.recv(readerUdpFD, &buf, buf.count, 0)
+                                if n > 0 {
+                                    if let reply = try? KoveEryaProtocol.parseDatagramReply(Data(buf[0..<n])) {
+                                        if handleReply(reply) { break }
                                     }
-                                    self.lastReplyUptime = ProcessInfo.processInfo.systemUptime
-                                    let sf = self.sentFrames
-                                    let sb = self.sentBytes
-                                    self.lock.unlock()
-                                    onStats(sf, sb)
+                                } else if n < 0 && errno != EINTR && errno != EAGAIN {
+                                    throw KoveProtocolError.system("UDP recv", errno)
                                 }
                             }
-                            cond.broadcast()
-                            let shouldStop = readerErr != nil
-                            cond.unlock()
-                            if notifyReady {
-                                self.onReadyForNextFrame?()
-                            }
-                            if shouldStop { break }
                         }
                     } catch {
                         cond.lock()
@@ -1239,63 +1885,129 @@ final class KoveEryaConnection: KoveJpegTransportConnection, @unchecked Sendable
                     }
                 }
 
+                // 5. MIRROR_START (0x04) handshake: every 500ms up to 16 attempts
+                let startPkt = KoveEryaProtocol.start(width: requestWidth, height: requestHeight)
                 for _ in 1...16 {
-                    try v.writeAll(KoveEryaProtocol.start(width: requestWidth, height: requestHeight))
+                    try writeVideoRaw(startPkt)
                     cond.lock()
                     let deadline = Date().addingTimeInterval(0.5)
-                    while isRunning() && !readerDone && readerErr == nil && params == nil {
+                    while isRunning() && !readerDone && readerErr == nil && okParams == nil {
                         if !cond.wait(until: deadline) { break }
                     }
-                    let ready = params
+                    let ready = okParams
                     let err = readerErr
                     cond.unlock()
                     if let err { throw err }
-                    if let ready {
-                        lock.lock()
-                        connected = true
-                        lastReplyUptime = ProcessInfo.processInfo.systemUptime
-                        lock.unlock()
-                        onLog("Erya 协商成功 \(ready.width)×\(ready.height) JPEG 420 @ 最高 15 FPS")
-                        onStatus("已连接 Erya (\(ready.width)×\(ready.height))")
-                        onConnected(ready.width, ready.height, 15, "凯越官方仪表 (Erya)")
-                        break
-                    }
-                }
-                guard params != nil else {
-                    throw KoveProtocolError.timeout("Erya 未返回 OK 参数，请检查仪表热点 IP/端口")
+                    if ready != nil { break }
                 }
 
+                guard let ready = okParams else {
+                    throw KoveProtocolError.timeout("Erya 未返回 13 字节 OK 握手响应")
+                }
+
+                lock.lock()
+                connected = true
+                lastReplyUptime = ProcessInfo.processInfo.systemUptime
+                lock.unlock()
+
+                let modeTag = ready.isH264Mode
+                    ? "H.264 \(ready.h264BitrateBps / 1000)kbps\(useTcpVid ? " TCP" : " UDP")"
+                    : "JPEG \(ready.bitRate)"
+                onLog("Erya 握手 OK: \(ready.width)×\(ready.height)@\(ready.effectiveFPS)fps [\(modeTag)]")
+                onStatus("已连接凯越尔雅仪表 (\(ready.width)×\(ready.height) \(modeTag))")
+
+                // 6. H.264 sender thread (when H.264 mode)
+                if ready.isH264Mode {
+                    DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+                        self?.runH264SenderLoop(onLog: onLog, onStats: onStats)
+                    }
+                }
+
+                onConnected(ready, ready.isH264Mode ? "凯越尔雅 H.264" : "凯越尔雅 JPEG \(ready.bitRate)")
+                onNeedKeyframe?()
+
+                // 7. 12s watchdog
                 cond.lock()
                 while isRunning() && !readerDone && readerErr == nil {
                     lock.lock()
                     let idle = ProcessInfo.processInfo.systemUptime - lastReplyUptime
                     lock.unlock()
-                    if idle > 12 {
-                        readerErr = KoveProtocolError.timeout("Erya 等待仪表心跳或 ACK 超时")
+                    if idle > 12.0 {
+                        readerErr = KoveProtocolError.timeout("Erya 等待仪表心跳/ACK 超时 (12s)")
                         break
                     }
-                    _ = cond.wait(until: Date().addingTimeInterval(1))
+                    _ = cond.wait(until: Date().addingTimeInterval(0.5))
                 }
                 let loopErr = readerErr
                 cond.unlock()
                 if let loopErr { throw loopErr }
             } catch {
-                vSock?.close()
-                cSock?.close()
+                cancelHeartbeatTimer()
+                closeTransportSockets()
                 lock.lock()
                 let wasConn = connected
                 connected = false
                 permit = false
-                videoSocket = nil
-                controlSocket = nil
                 lock.unlock()
+
+                h264Cond.lock()
+                h264Queue.removeAll()
+                h264Cond.broadcast()
+                h264Cond.unlock()
+
                 if isRunning() {
-                    if wasConn {
-                        onDisconnected(error.localizedDescription)
-                    }
-                    onStatus("等待 Erya 连接：\(error.localizedDescription)")
-                    Thread.sleep(forTimeInterval: 2.0)
+                    if wasConn { onDisconnected(error.localizedDescription) }
+                    onStatus("等待尔雅连接：\(error.localizedDescription)")
+                    wakeCond.lock()
+                    _ = wakeCond.wait(until: Date().addingTimeInterval(2.0))
+                    wakeCond.unlock()
                 }
+            }
+        }
+    }
+
+    private func runH264SenderLoop(onLog: @escaping (String) -> Void, onStats: @escaping (Int64, Int64) -> Void) {
+        while isConnected && isH264Mode {
+            h264Cond.lock()
+            while h264Queue.isEmpty && isConnected {
+                _ = h264Cond.wait(until: Date().addingTimeInterval(0.2))
+            }
+            guard isConnected else {
+                h264Cond.unlock()
+                break
+            }
+            guard !h264Queue.isEmpty else {
+                h264Cond.unlock()
+                continue
+            }
+            let item = h264Queue.removeFirst()
+            h264Cond.unlock()
+
+            lock.lock()
+            let paused = streamPaused
+            let elapsed = UInt32(truncatingIfNeeded: UInt64(max(0, ProcessInfo.processInfo.systemUptime - beganUptime) * 1000))
+            let idx = videoIndex
+            videoIndex &+= 1
+            lock.unlock()
+            if paused { continue }
+
+            do {
+                let pkt = try KoveEryaProtocol.h264Nalu(item.nalu, videoIndex: idx, timestampMs: elapsed)
+                try writeVideoRaw(pkt)
+                lock.lock()
+                sentFrames += 1
+                sentBytes += Int64(pkt.count)
+                let sf = sentFrames
+                let sb = sentBytes
+                lock.unlock()
+                armHeartbeatOnFirstFrame()
+                if sf == 1 || sf % 30 == 0 {
+                    onStats(sf, sb)
+                }
+            } catch {
+                onLog("Erya H.264 发送异常：\(error.localizedDescription)")
+                closeTransportSockets()
+                break
             }
         }
     }
@@ -1500,5 +2212,229 @@ enum KoveEasyConnProtocol {
 
     static func u32LE(_ data: Data, _ offset: Int) -> UInt32 {
         UInt32(u16LE(data, offset)) | (UInt32(u16LE(data, offset + 2)) << 16)
+    }
+}
+
+/// EasyConn / CarbitLink EC-BTP BLE 组网唤醒协议编解码（无 UIKit 依赖，可直接跑 macOS 单测）。
+/// 帧格式：`0x24 | CMD | LEN(=payload.count+4) | payload... | XOR | 0x0A`
+/// 用于断电重启后免开官方亿联 App 直接通过蓝牙 `0x30 -> 0x50` 唤醒仪表 Wi-Fi 并读取 SSID/密码或 IP。
+enum KoveEcBtpProtocol {
+    static let headerByte: UInt8 = 0x24
+    static let footerByte: UInt8 = 0x0A
+
+    static let advUUID6967 = "6967"
+    static let advUUIDB360Short = "B360"
+    static let serviceUUIDB360 = "0000B360-D6D8-C7EC-BDF0-EAB1BFC6BCBC"
+    static let serviceUUIDB363 = "0000B363-D6D8-C7EC-BDF0-EAB1BFC6BCBC"
+    static let serviceUUIDB364Scrambled = "0000B364-D6D8-C7EC-BDF0-EAB1BFC6BCBC"
+
+    static let cmdClockEpoch: UInt8 = 0x01
+    static let cmdClientInfo: UInt8 = 0x30
+    static let cmdRequestBuildNet: UInt8 = 0x50
+    static let cmdNotifyApInfo: UInt8 = 0x52
+    static let cmdNotifyCarNetInfo: UInt8 = 0x53
+    static let cmdClockString: UInt8 = 0x55
+    static let cmdSupportFunction: UInt8 = 0x58
+
+    static let statusAuthPending = -1
+    static let statusAlreadyBuilt = 0
+    static let statusPhoneJoinsDash = 1
+    static let statusUsePhoneAp = 2
+    static let modeWifiDirect = 8
+
+    struct Frame: Equatable {
+        let command: UInt8
+        let payload: Data
+
+        var payloadUTF8: String {
+            var trimmed = payload
+            while trimmed.last == 0 { trimmed.removeLast() }
+            return String(data: trimmed, encoding: .utf8) ?? ""
+        }
+    }
+
+    struct BuildNetReply: Equatable {
+        let status: Int
+        let dashSsid: String
+        let dashPassword: String
+        let dashMac: String
+        let dashAuth: String
+        let dashName: String
+        let dashMode: Int
+        let phoneApFrequency: Int
+
+        var isWifiDirect: Bool {
+            dashMode == KoveEcBtpProtocol.modeWifiDirect
+                || dashSsid.hasPrefix("DIRECT-")
+                || dashSsid.hasPrefix("direct-")
+        }
+    }
+
+    static func encodeFrame(command: UInt8, payload: Data = Data()) -> Data {
+        precondition(payload.count + 4 <= 255, "EC-BTP payload too large")
+        let len = UInt8(payload.count + 4)
+        var out = Data(capacity: payload.count + 5)
+        out.append(headerByte)
+        out.append(command)
+        out.append(len)
+        out.append(payload)
+        var xor: UInt8 = headerByte ^ command ^ len
+        for b in payload { xor ^= b }
+        out.append(xor)
+        out.append(footerByte)
+        return out
+    }
+
+    static func clientInfoFrame(phoneID: String = "MoTou") -> Data {
+        let clean = phoneID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let obj: [String: Any] = ["phoneType": 0, "phoneID": clean.isEmpty ? "MoTou" : clean]
+        let json = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{\"phoneType\":0,\"phoneID\":\"MoTou\"}".utf8)
+        return encodeFrame(command: cmdClientInfo, payload: json)
+    }
+
+    static func requestBuildNetFrame() -> Data {
+        encodeFrame(command: cmdRequestBuildNet)
+    }
+
+    static func notifyApInfoFrame(ssid: String, password: String, ip: String = "", mac: String = "") -> Data {
+        var obj: [String: Any] = [
+            "ssid": ssid,
+            "pwd": password,
+            "auth": password.isEmpty ? "NONE" : "WPA2",
+            "mac": mac
+        ]
+        if !ip.isEmpty { obj["ip"] = ip }
+        let json = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
+        return encodeFrame(command: cmdNotifyApInfo, payload: json)
+    }
+
+    static func clockEpochReply(epochMs: Int64, tzOffsetMs: Int64) -> Data {
+        var local = (epochMs &+ tzOffsetMs).littleEndian
+        let payload = Swift.withUnsafeBytes(of: &local) { Data($0) }
+        return encodeFrame(command: cmdClockEpoch, payload: payload)
+    }
+
+    static func clockStringReply(date: Date = Date(), timeZone: TimeZone = .current) -> Data {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = timeZone
+        df.dateFormat = "dd.MM.yyyy HH:mm:ss:SSS"
+        return encodeFrame(command: cmdClockString, payload: Data(df.string(from: date).utf8))
+    }
+
+    static func parseBuildNetReply(_ payload: Data) -> BuildNetReply? {
+        let text = Frame(command: cmdRequestBuildNet, payload: payload).payloadUTF8
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = text.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return nil
+        }
+        let status = (obj["status"] as? NSNumber)?.intValue ?? statusAuthPending
+        let freq = (obj["phoneApFrequency"] as? NSNumber)?.intValue ?? 0
+        let info = obj["carNetDeviceInfo"] as? [String: Any]
+        let ssid = (info?["ssid"] as? String) ?? (obj["ssid"] as? String) ?? ""
+        let pwd = (info?["pwd"] as? String) ?? (obj["pwd"] as? String) ?? ""
+        let mac = (info?["mac"] as? String) ?? (obj["mac"] as? String) ?? ""
+        let auth = (info?["auth"] as? String) ?? (obj["auth"] as? String) ?? ""
+        let name = (info?["name"] as? String) ?? (obj["name"] as? String) ?? ""
+        let mode = (info?["mode"] as? NSNumber)?.intValue ?? (obj["mode"] as? NSNumber)?.intValue ?? 0
+        return BuildNetReply(
+            status: status,
+            dashSsid: ssid,
+            dashPassword: pwd,
+            dashMac: mac,
+            dashAuth: auth,
+            dashName: name,
+            dashMode: mode,
+            phoneApFrequency: freq
+        )
+    }
+
+    static func parseDashIPFrom0x53(_ payload: Data) -> String? {
+        let text = Frame(command: cmdNotifyCarNetInfo, payload: payload).payloadUTF8
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = text.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return nil
+        }
+        if let direct = (obj["ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           isValidIPv4(direct), !direct.hasPrefix("127.") {
+            return direct
+        }
+        if let list = obj["data"] as? [[String: Any]] {
+            var fallback: String?
+            for item in list {
+                let ip = (item["ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let name = (item["name"] as? String)?.lowercased() ?? ""
+                guard isValidIPv4(ip), !ip.hasPrefix("127.") else { continue }
+                if name.contains("wlan") || name.contains("p2p") || name.contains("ap") {
+                    return ip
+                }
+                if fallback == nil { fallback = ip }
+            }
+            return fallback
+        }
+        return nil
+    }
+
+    static func isValidIPv4(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        for p in parts {
+            guard !p.isEmpty, p.count <= 3, let v = Int(p), (0...255).contains(v) else { return false }
+        }
+        return true
+    }
+
+    struct FrameAssembler {
+        private var buffer = Data()
+
+        mutating func reset() { buffer.removeAll(keepingCapacity: false) }
+
+        mutating func append(_ chunk: Data) -> [Frame] {
+            guard !chunk.isEmpty else { return [] }
+            buffer.append(chunk)
+            let bytes = [UInt8](buffer)
+            var frames: [Frame] = []
+            var pos = 0
+
+            while pos < bytes.count {
+                if bytes[pos] != KoveEcBtpProtocol.headerByte {
+                    pos += 1
+                    continue
+                }
+                if bytes.count - pos < 5 { break }
+                let cmd = bytes[pos + 1]
+                let lenField = Int(bytes[pos + 2])
+                if lenField < 4 {
+                    pos += 1
+                    continue
+                }
+                let totalLen = lenField + 1
+                if bytes.count - pos < totalLen { break }
+                if bytes[pos + totalLen - 1] != KoveEcBtpProtocol.footerByte {
+                    pos += 1
+                    continue
+                }
+                let payloadLen = lenField - 4
+                var xor: UInt8 = 0
+                for i in pos..<(pos + 3 + payloadLen) { xor ^= bytes[i] }
+                if xor != bytes[pos + 3 + payloadLen] {
+                    pos += 1
+                    continue
+                }
+                let payload = payloadLen > 0 ? Data(bytes[(pos + 3)..<(pos + 3 + payloadLen)]) : Data()
+                frames.append(Frame(command: cmd, payload: payload))
+                pos += totalLen
+            }
+
+            if pos < bytes.count {
+                let remaining = bytes.count - pos
+                buffer = remaining <= 1024 ? Data(bytes[pos...]) : Data()
+            } else {
+                buffer.removeAll(keepingCapacity: true)
+            }
+            return frames
+        }
     }
 }

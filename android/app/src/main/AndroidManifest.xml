@@ -8,23 +8,24 @@
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation" />
 
-    <!-- Bluetooth for Handlebar, Cluster BLE & iPhone CarPlay handoff -->
+    <!-- Bluetooth for Cluster BLE Wake & Erya 0xAAA0 Bootstrap -->
     <uses-permission android:name="android.permission.BLUETOOTH" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
 
-    <!-- Location -->
+    <!-- Location (required for Wi-Fi Direct / BLE scan on Android <= 12) -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
-    <!-- USB Host for Carlinkit / AutoKit CarPlay Dongles & CH341 -->
-    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <!-- Optional Camera for scanning Kove Erya / EasyConn cluster QR codes -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <!-- Foreground Service & Power Management -->
-    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
@@ -43,12 +44,7 @@
         android:supportsRtl="true"
         android:largeHeap="true"
         android:resizeableActivity="true"
-        android:theme="@style/Theme.CarPlaySiQiRelay"
-        tools:replace="android:allowBackup,android:label,android:theme,android:icon,android:roundIcon">
-
-        <meta-data
-            android:name="android.allow_multiple_resumed_activities"
-            android:value="true" />
+        android:theme="@style/Theme.CarPlaySiQiRelay">
 
         <activity
             android:name=".MainActivity"
@@ -80,6 +76,12 @@
             android:screenOrientation="portrait"
             android:configChanges="orientation|screenSize|screenLayout|uiMode" />
 
+        <activity
+            android:name=".KoveQrScannerActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|screenLayout|uiMode" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.motou.diagprovider"
@@ -93,39 +95,8 @@
         <activity
             android:name=".CarLifePreviewActivity"
             android:exported="false"
-            android:screenOrientation="sensorLandscape"
+            android:screenOrientation="unspecified"
             android:configChanges="orientation|screenSize|screenLayout|uiMode" />
-
-        <!-- Embedded DiPlay settings/pairing host kept accessible in-app; hide duplicate launcher icon -->
-        <activity
-            android:name="com.shilapi.xcertplay.DiPlayActivity"
-            tools:node="merge">
-            <intent-filter tools:node="removeAll" />
-        </activity>
-
-        <activity
-            android:name="com.shilapi.xcertplay.CarPlayHostActivity"
-            android:screenOrientation="sensorLandscape"
-            tools:node="merge"
-            tools:replace="android:screenOrientation" />
-
-        <activity
-            android:name="com.shilapi.xcertplay.SameTaskCarPlayHostActivity"
-            android:screenOrientation="sensorLandscape"
-            tools:node="merge"
-            tools:replace="android:screenOrientation" />
-
-        <receiver
-            android:name="com.shilapi.xcertplay.PhoneBluetoothReceiver"
-            tools:node="remove" />
-
-        <service android:name="com.shilapi.xcertplay.shared.MyCarAppService" tools:node="remove" />
-        <meta-data android:name="androidx.car.app.minCarApiLevel" tools:node="remove" />
-        <receiver android:name="com.shilapi.xcertplay.BootReceiver" tools:node="remove" />
-        <service
-            android:name="com.shilapi.xcertplay.DiPlaySessionService"
-            android:stopWithTask="false"
-            tools:node="merge" />
 
         <service
             android:name=".BridgeService"

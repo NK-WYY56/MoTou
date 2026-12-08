@@ -11,7 +11,7 @@ import android.view.MotionEvent;
 import android.view.Surface;
 
 import com.carplay.siqirelay.carplay.DiPlayConfigOptimizer;
-import com.carplay.siqirelay.input.HandlebarKeyBridge;
+import com.carplay.siqirelay.diag.MoTouDiagnosticLogger;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -124,8 +124,19 @@ public class CarLifeLocalReceiver {
             public void onFirstFrameRendered(int width, int height) {
                 negotiatedWidth = width;
                 negotiatedHeight = height;
+                MoTouDiagnosticLogger.log("CARLIFE", "CarLife 首帧渲染成功: 实际解码尺寸 " + width + "x" + height);
                 updateState(State.STREAMING, "本机 CarLife 投屏中（" + width + "×" + height + "）");
                 notifyFrame(Math.max(1L, decodedFrames), width, height);
+            }
+
+            @Override
+            public void onVideoSizeChanged(int width, int height) {
+                if (width >= 240 && height >= 240) {
+                    negotiatedWidth = width;
+                    negotiatedHeight = height;
+                    MoTouDiagnosticLogger.log("CARLIFE", "CarLife 解码器输出尺寸变更: " + width + "x" + height);
+                    notifyFrame(Math.max(1L, decodedFrames), width, height);
+                }
             }
 
             @Override
@@ -302,37 +313,6 @@ public class CarLifeLocalReceiver {
                 Log.w(TAG, "sendRawHardKeyCode error: " + e.getMessage());
             }
         });
-    }
-
-    public void sendHardKey(HandlebarKeyBridge.KeyAction action, boolean isLongPress) {
-        if (!isConnected() || action == null) return;
-        final int carlifeKeyCode;
-        switch (action) {
-            case UP:
-                carlifeKeyCode = 19; // KEYCODE_DPAD_UP
-                break;
-            case DOWN:
-                carlifeKeyCode = 20; // KEYCODE_DPAD_DOWN
-                break;
-            case CONFIRM:
-                carlifeKeyCode = isLongPress ? 231 : 23; // KEYCODE_VOICE_ASSIST / KEYCODE_DPAD_CENTER
-                break;
-            case BACK:
-                carlifeKeyCode = 4; // KEYCODE_BACK
-                break;
-            case SIRI:
-                carlifeKeyCode = 231; // KEYCODE_VOICE_ASSIST
-                break;
-            case NEXT:
-                carlifeKeyCode = 87; // KEYCODE_MEDIA_NEXT
-                break;
-            case PREV:
-                carlifeKeyCode = 88; // KEYCODE_MEDIA_PREVIOUS
-                break;
-            default:
-                return;
-        }
-        sendRawHardKeyCode(carlifeKeyCode);
     }
 
     public void sendTouch(int action, int x, int y) {
@@ -756,10 +736,13 @@ public class CarLifeLocalReceiver {
     private void sendHuInfoAndMaybeAuth(int mdVer) throws IOException {
         if (!huInfoSent) {
             huInfoSent = true;
+            DiPlayConfigOptimizer.BikePresetSpec spec = DiPlayConfigOptimizer.getActivePresetSpec(context);
+            String modelLabel = (spec != null && spec.modelName != null && !spec.modelName.isEmpty())
+                    ? spec.modelName : "Kove-450RR";
             byte[] info = new CarLifeProtocol.ProtoWriter()
                     .writeString(1, "Android")
                     .writeString(4, "MoTou")
-                    .writeString(14, "Kove-450RR")
+                    .writeString(14, modelLabel)
                     .writeString(20, "1")
                     .writeString(24, "4.0.0")
                     .toByteArray();
@@ -808,6 +791,7 @@ public class CarLifeLocalReceiver {
         CarLifeProtocol.writeMessage(cmdOut, CarLifeProtocol.CH_CMD,
                 CarLifeProtocol.MSG_CMD_VIDEO_ENCODER_INIT, init);
         Log.i(TAG, "Sent VIDEO_ENCODER_INIT " + negotiatedWidth + "x" + negotiatedHeight + "@30fps");
+        MoTouDiagnosticLogger.log("CARLIFE", "发送 VIDEO_ENCODER_INIT 请求画布 " + negotiatedWidth + "x" + negotiatedHeight + "@30fps");
     }
 
     private void handleVideoEncoderInitDone(byte[] payload) throws IOException {
@@ -821,6 +805,7 @@ public class CarLifeLocalReceiver {
                 clusterDecoder.configureDimensions(w, h);
                 previewDecoder.configureDimensions(w, h);
             }
+            MoTouDiagnosticLogger.log("CARLIFE", "收到 VIDEO_ENCODER_INIT_DONE 协商尺寸: " + negotiatedWidth + "x" + negotiatedHeight);
         }
         OutputStream out = cmdOut;
         if (out != null) {

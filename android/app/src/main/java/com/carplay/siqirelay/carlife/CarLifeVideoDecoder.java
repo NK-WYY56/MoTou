@@ -22,6 +22,7 @@ public class CarLifeVideoDecoder {
     public interface Callback {
         void onFirstFrameRendered(int width, int height);
         void onFrameDecoded(long frameCount);
+        default void onVideoSizeChanged(int width, int height) {}
     }
 
     private final Object lock = new Object();
@@ -182,6 +183,9 @@ public class CarLifeVideoDecoder {
             format.setByteBuffer("csd-1", ByteBuffer.wrap(pps));
             MediaCodec codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
             codec.configure(format, outputSurface, null, 0);
+            try {
+                codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT);
+            } catch (Exception ignored) {}
             codec.start();
 
             decoder = codec;
@@ -211,9 +215,21 @@ public class CarLifeVideoDecoder {
                         if (cb != null) cb.onFrameDecoded(decodedCount);
                     } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         MediaFormat fmt = codec.getOutputFormat();
-                        if (fmt.containsKey(MediaFormat.KEY_WIDTH) && fmt.containsKey(MediaFormat.KEY_HEIGHT)) {
-                            width = fmt.getInteger(MediaFormat.KEY_WIDTH);
-                            height = fmt.getInteger(MediaFormat.KEY_HEIGHT);
+                        int newW = width;
+                        int newH = height;
+                        if (fmt.containsKey("crop-right") && fmt.containsKey("crop-left")
+                                && fmt.containsKey("crop-bottom") && fmt.containsKey("crop-top")) {
+                            newW = fmt.getInteger("crop-right") - fmt.getInteger("crop-left") + 1;
+                            newH = fmt.getInteger("crop-bottom") - fmt.getInteger("crop-top") + 1;
+                        } else if (fmt.containsKey(MediaFormat.KEY_WIDTH) && fmt.containsKey(MediaFormat.KEY_HEIGHT)) {
+                            newW = fmt.getInteger(MediaFormat.KEY_WIDTH);
+                            newH = fmt.getInteger(MediaFormat.KEY_HEIGHT);
+                        }
+                        if (newW >= 240 && newH >= 240 && (newW != width || newH != height)) {
+                            width = newW;
+                            height = newH;
+                            Callback cb = callback;
+                            if (cb != null) cb.onVideoSizeChanged(width, height);
                         }
                     }
                 } catch (IllegalStateException e) {

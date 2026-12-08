@@ -226,61 +226,30 @@ final class KoveJpegOutput {
                 }
             }
 
-            if transport == .erya {
-                let erya = KoveEryaConnection()
-                erya.onReadyForNextFrame = { [weak self] in
-                    self?.scheduleEncodeIfReady()
-                }
-                conn = erya
-                erya.start(
-                    targetIP: resolvedIP,
-                    videoPort: eryaVideoPort,
-                    controlPort: eryaControlPort,
-                    requestWidth: streamWidth,
-                    requestHeight: streamHeight,
-                    onConnected: { [weak self] w, h, fps, label in
-                        guard let self, self.active else { return }
-                        self.lock.lock()
-                        self.targetFPS = max(1, fps)
-                        self.lastSentJPEGUptime = -Double.infinity
-                        self.lock.unlock()
-                        stateUpdate("已连接 \(label) (\(w)×\(h) @ 最高 \(fps) FPS)")
-                        self.requestKeyframe()
-                        self.scheduleEncodeIfReady()
-                    },
-                    onDisconnected: { reason in
-                        stateUpdate("Erya 已断开：\(reason)")
-                    },
-                    onStatus: stateUpdate,
-                    onLog: onLog,
-                    onStats: statsUpdate
-                )
-            } else {
-                let yunmo = KoveYunmoConnection()
-                yunmo.onReadyForNextFrame = { [weak self] in
-                    self?.scheduleEncodeIfReady()
-                }
-                conn = yunmo
-                yunmo.start(
-                    targetIP: resolvedIP,
-                    onConnected: { [weak self] w, h, fps, label in
-                        guard let self, self.active else { return }
-                        self.lock.lock()
-                        self.targetFPS = max(1, fps)
-                        self.lastSentJPEGUptime = -Double.infinity
-                        self.lock.unlock()
-                        stateUpdate("已连接 \(label) (\(w)×\(h) @ 最高 \(fps) FPS)")
-                        self.requestKeyframe()
-                        self.scheduleEncodeIfReady()
-                    },
-                    onDisconnected: { reason in
-                        stateUpdate("Yunmo 已断开：\(reason)")
-                    },
-                    onStatus: stateUpdate,
-                    onLog: onLog,
-                    onStats: statsUpdate
-                )
+            let yunmo = KoveYunmoConnection()
+            yunmo.onReadyForNextFrame = { [weak self] in
+                self?.scheduleEncodeIfReady()
             }
+            conn = yunmo
+            yunmo.start(
+                targetIP: resolvedIP,
+                onConnected: { [weak self] w, h, fps, label in
+                    guard let self, self.active else { return }
+                    self.lock.lock()
+                    self.targetFPS = max(1, fps)
+                    self.lastSentJPEGUptime = -Double.infinity
+                    self.lock.unlock()
+                    stateUpdate("已连接 \(label) (\(w)×\(h) @ 最高 \(fps) FPS)")
+                    self.requestKeyframe()
+                    self.scheduleEncodeIfReady()
+                },
+                onDisconnected: { reason in
+                    stateUpdate("Yunmo 已断开：\(reason)")
+                },
+                onStatus: stateUpdate,
+                onLog: onLog,
+                onStats: statsUpdate
+            )
             startKeepAliveLoop()
         }
 

@@ -32,6 +32,7 @@ final class NativeReceiver {
     private let siqiKove = SiqiKoveOutput()
     private let koveJpeg = KoveJpegOutput()
     private let koveEasyConn = KoveEasyConnOutput()
+    private let koveErya = KoveEryaOutput()
     private var activeOutputTransport: SiqiClusterTransport = .thinkerRide
     private var discoveryService: NetService?
     private var loggedFeedbackCount = 0
@@ -88,7 +89,7 @@ final class NativeReceiver {
                         onLog: { [weak self] in self?.log($0) },
                         requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "亿联仪表关键帧同步") }
                     )
-                case .yunmo, .erya:
+                case .yunmo:
                     self.koveJpeg.start(
                         transport: configuration.siqiTransport,
                         targetIP: configuration.koveTargetIP,
@@ -102,7 +103,25 @@ final class NativeReceiver {
                         onState: { [weak self] in self?.onSiqiKoveState?($0) },
                         onSnapshot: { [weak self] in self?.onSiqiSnapshot?($0) },
                         onLog: { [weak self] in self?.log($0) },
-                        requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "直连仪表关键帧同步") }
+                        requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "625X 仪表关键帧同步") }
+                    )
+                case .erya:
+                    self.koveErya.start(
+                        targetIP: configuration.koveTargetIP,
+                        videoPort: configuration.eryaVideoPort,
+                        controlPort: configuration.eryaControlPort,
+                        useTcpControl: configuration.eryaUseTcpControl,
+                        useTcpVideo: configuration.eryaUseTcpVideo,
+                        streamWidth: configuration.siqiStreamWidth,
+                        streamHeight: configuration.siqiStreamHeight,
+                        viewportTop: configuration.viewportTopPixels,
+                        viewportHeight: configuration.viewportHeightPixels,
+                        lockCustomResolution: configuration.customResolutionOverride,
+                        aspectFit: false,
+                        onState: { [weak self] in self?.onSiqiKoveState?($0) },
+                        onSnapshot: { [weak self] in self?.onSiqiSnapshot?($0) },
+                        onLog: { [weak self] in self?.log($0) },
+                        requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "尔雅仪表关键帧同步") }
                     )
                 }
             }
@@ -140,10 +159,25 @@ final class NativeReceiver {
                 self.siqiKove.forceKeyframe()
             case .easyConn:
                 self.koveEasyConn.forceKeyframe()
-            case .yunmo, .erya:
+            case .yunmo:
                 self.koveJpeg.forceKeyframe()
+            case .erya:
+                self.koveErya.forceKeyframe()
             }
             self.requestKeyFrameOnQueue(reason: "手动刷新仪表画面")
+        }
+    }
+
+    func hintEasyConnDashIP(_ ip: String) {
+        queue.async { [weak self] in
+            self?.koveEasyConn.hintDashIP(ip)
+        }
+    }
+
+    func hintEryaEndpoint(ip: String, videoPort: UInt16?, controlPort: UInt16?, useTcpControl: Bool?, useTcpVideo: Bool?) {
+        queue.async { [weak self] in
+            self?.koveErya.hintEndpoint(ip: ip, videoPort: videoPort, controlPort: controlPort,
+                                         useTcpControl: useTcpControl, useTcpVideo: useTcpVideo)
         }
     }
 
@@ -364,6 +398,7 @@ final class NativeReceiver {
         generation = UUID(); listener?.cancel(); listener = nil
         siqiKove.stop()
         koveEasyConn.stop()
+        koveErya.stop()
         koveJpeg.stop()
         localSkipping = false; keyframeWantedSince = nil; keyframeLastSent = nil; keyframeAttempts = 0
         touchSlots.reset()
@@ -474,8 +509,10 @@ final class NativeReceiver {
                             self.siqiKove.append(data, codec: codec, keyframe: keyframe)
                         case .easyConn:
                             self.koveEasyConn.append(data, codec: codec, keyframe: keyframe)
-                        case .yunmo, .erya:
+                        case .yunmo:
                             self.koveJpeg.append(data, codec: codec, keyframe: keyframe)
+                        case .erya:
+                            self.koveErya.append(data, codec: codec, keyframe: keyframe)
                         }
                     }
                     guard self.localVideoEnabled else { return }

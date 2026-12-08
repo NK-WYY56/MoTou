@@ -4,20 +4,20 @@ import NetworkExtension
 import ReplayKit
 import UIKit
 
-/// 摩投 主界面（复刻 Android 摩投 三卡片架构）：
-/// 1 · 连接思骑仪表（一键复制默认密码 12345678 + 自动记住仪表热点名，无需繁琐预设管理）
-/// 2 · 本机 CARPLAY（一键启动/断开 + 全屏预览 + 刷新仪表画面）
-/// 3 · 蓝牙按键控制器（支持蓝牙 HID 方向键/手柄控制器操控 CarPlay）
+/// 摩投 主界面（精简双卡片架构）：
+/// 1 · 连接车机（支持思骑 / 亿联蓝牙唤醒 / 450RR 曼岛二代尔雅 BLE+二维码 / 625X）
+/// 2 · 本机 CARPLAY / 手机整屏镜像（一键启动/断开 + 全屏预览 + 刷新仪表画面）
 final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     private static let defaultSiqiPassword = "12345678"
 
     private let receiver = NativeReceiver()
     private let mirrorReceiver = SiqiMirrorReceiver()
+    private let easyConnBLE = KoveEasyConnBLE()
+    private let eryaBLE = KoveEryaBLE()
     private let sameDevice = SameDeviceProbe()
     private let controlBrowser = CarPlayControlBrowser()
     private let keepAlive = BackgroundKeepAlive()
-    private let handlebar = SiqiHandlebarController()
-    private let wifiPathMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
+    private let wifiPathMonitor = NWPathMonitor()
 
     private var identity: AccessoryIdentity?
     private var running = false
@@ -37,12 +37,6 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     private var startupHintTask: DispatchWorkItem?
     private var startupHintGeneration = UUID()
     private var clusterSnapshot: SiqiClusterSnapshot = .idle
-    private var controllerSnapshot: SiqiControllerSnapshot = SiqiControllerSnapshot(
-        connected: false,
-        controllerName: nil,
-        mediaRemoteEnabled: false,
-        lastActionSummary: nil
-    )
     private var liveCanvasSize: (width: Int, height: Int) = (1280, 560)
     private var liveStreamSize: (width: Int, height: Int) = (1280, 640)
     private var sessionHasVehicleButton = false
@@ -59,6 +53,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             }
             UserDefaults.standard.set(safePreset.rawValue, forKey: "siqiBikePreset")
             UserDefaults.standard.set(safePreset.rawValue, forKey: "siqiLastBuiltInBikePreset")
+            syncBleLifecycles()
         }
     }
     var isCustomResolutionEnabled: Bool = false {
@@ -68,6 +63,12 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     }
     var isPhoneMirrorMode: Bool = false {
         didSet { UserDefaults.standard.set(isPhoneMirrorMode, forKey: "motouPhoneMirrorModeV1") }
+    }
+    var mirrorRotation: SiqiMirrorRotation = .auto {
+        didSet {
+            UserDefaults.standard.set(mirrorRotation.rawValue, forKey: "motouMirrorRotationV1")
+            mirrorReceiver.setMirrorRotation(mirrorRotation)
+        }
     }
     var customDisplayProfile: SiqiCustomDisplayProfile = SiqiCustomDisplayProfile.loadSaved() {
         didSet { customDisplayProfile.save() }
@@ -86,6 +87,12 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     }
     var eryaControlPort: UInt16 = 11113 {
         didSet { UserDefaults.standard.set(Int(eryaControlPort), forKey: "eryaControlPort") }
+    }
+    var eryaUseTcpControl: Bool = true {
+        didSet { UserDefaults.standard.set(eryaUseTcpControl, forKey: "eryaUseTcpControl") }
+    }
+    var eryaUseTcpVideo: Bool = true {
+        didSet { UserDefaults.standard.set(eryaUseTcpVideo, forKey: "eryaUseTcpVideo") }
     }
     var selectedIconPreset: SiqiIconSizePreset = .large {
         didSet { UserDefaults.standard.set(selectedIconPreset.rawValue, forKey: "siqiIconSizePresetV2") }
@@ -130,7 +137,6 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     var isMFiIdentityLoaded: Bool { identity != nil }
     var activeWiFiSSID: String { clusterWiFiSSID }
     var currentLogLines: [String] { SiqiDiagnosticLogger.shared.allLines() }
-    var lastControllerActionText: String? { controllerSnapshot.lastActionSummary }
 
     // UI elements
     private let scrollView = UIScrollView()
@@ -152,6 +158,14 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     private let wifiSpaceWarningLabel = SiqiStyle.makeSecondaryLabel("⚠️ 检测到热点名称包含空格，思骑仪表热点通常不含空格", size: 12)
     private let fixWifiSpaceButton = SiqiButton(title: "一键去空格", variant: .secondary, fontSize: 11, height: 28)
     private let connectWiFiButton = SiqiButton(title: "复制密码 12345678 · 连仪表 Wi-Fi", variant: .secondary, fontSize: 13, height: 42)
+    private let easyConnBleBox = UIStackView()
+    private let easyConnBleStatusLabel = SiqiStyle.makeSecondaryLabel("亿联断电重启后可直接蓝牙唤醒仪表 Wi-Fi，无需先打开亿联 App", size: 12)
+    private let easyConnWakeButton = SiqiButton(title: "蓝牙唤醒并连亿联 Wi-Fi（免开亿联 App）", variant: .primary, fontSize: 13, height: 42)
+    private let eryaConnectBox = UIStackView()
+    private let eryaStatusLabel = SiqiStyle.makeSecondaryLabel("450RR 曼岛二代 / 凯越尔雅：开启 iPhone 个人热点后点击下方蓝牙引导，或扫码仪表二维码", size: 12)
+    private let eryaBleButton = SiqiButton(title: "蓝牙引导建链（450RR 曼岛二代）", variant: .primary, fontSize: 13, height: 42)
+    private let eryaQrButton = SiqiButton(title: "扫码 / 粘贴二维码", variant: .secondary, fontSize: 12.5, height: 38)
+    private let eryaHotspotButton = SiqiButton(title: "配置个人热点", variant: .secondary, fontSize: 12.5, height: 38)
     private let wifiPresetsButton = SiqiButton(title: "Wi-Fi 预设 · 切换/保存多个热点", variant: .secondary, fontSize: 13, height: 40)
 
     // Card 2: Self-hosted CarPlay / Phone Screen Mirror
@@ -163,6 +177,8 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     private let sessionDescLabel = SiqiStyle.makeSecondaryLabel("", size: 13)
     private let startButton = SiqiButton(title: "启动无线 CarPlay", variant: .primary, fontSize: 15, height: 52)
     private let mirrorPickerRow = UIView()
+    private let mirrorRotationBox = UIStackView()
+    private var mirrorRotationButtons: [SiqiButton] = []
     private let mirrorGuideButton = SiqiButton(title: "手机镜像使用说明（必看）", variant: .secondary, fontSize: 12, height: 36)
     private let fullscreenButton = SiqiButton(title: "全屏预览 / 触控", variant: .secondary, fontSize: 13, height: 44)
     private let refreshFrameButton = SiqiButton(title: "刷新仪表画面", variant: .secondary, fontSize: 13, height: 44)
@@ -171,12 +187,6 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     private var inlineVideoConstraints: [NSLayoutConstraint] = []
     private var videoHeightConstraint: NSLayoutConstraint?
     private let controlBar = UIStackView()
-
-    // Card 3: Bluetooth Handlebar Key Controller (matching Android card_controller)
-    private let controllerChip = SiqiChipView()
-    private let controllerNameLabel = UILabel()
-    private let controllerKeyLogLabel = SiqiStyle.makeSecondaryLabel("支持蓝牙手把方向键 / 游戏手柄（上 / 下 / 确认 / 返回 / 长按 Siri）", size: 13)
-    private let pairControllerButton = SiqiButton(title: "连接蓝牙按键控制器", variant: .secondary, fontSize: 13, height: 44)
 
     // Fullscreen overlay
     private var fullscreenContainer: UIView?
@@ -197,9 +207,6 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         wireCallbacks()
         loadIdentity()
         applyAppearance()
-        handlebar.mediaRemoteEnabled = false
-        handlebar.start()
-        controllerSnapshot = handlebar.currentSnapshot()
         tryAutoFillSSIDIfEmpty()
         refreshAllUI()
 
@@ -214,16 +221,17 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
                 guard let self else { return }
                 let ifaceNames = path.availableInterfaces.map { "\($0.name)(\($0.type.diagName))" }.joined(separator: ",")
                 let en0IP = ReceiverConfiguration.wifiIPv4Address() ?? "nil"
+                let activeIP = ReceiverConfiguration.hotspotOrWiFiIPv4Address() ?? "nil"
                 let cellUp = path.availableInterfaces.contains { $0.type == .cellular }
-                let pathDesc = "status=\(path.status) en0=\(en0IP) expensive=\(path.isExpensive) constrained=\(path.isConstrained) ifaces=[\(ifaceNames)]"
+                let pathDesc = "status=\(path.status) en0=\(en0IP) lan=\(activeIP) expensive=\(path.isExpensive) constrained=\(path.isConstrained) ifaces=[\(ifaceNames)]"
                 SiqiDiagnosticLogger.shared.setNWPathSummary(pathDesc, cellUp: cellUp)
                 SiqiDiagnosticLogger.shared.record("NWPath 变化: \(pathDesc)", category: "NET")
-                if ReceiverConfiguration.wifiIPv4Address() == nil {
+                if ReceiverConfiguration.hotspotOrWiFiIPv4Address() == nil {
                     self.manualStopSuppressesAutoStart = false
                 }
                 self.refreshClusterCard()
                 self.evaluateWiFiLeaveAutoStop()
-                self.scheduleAutoStartCheck(trigger: "Wi-Fi 状态变化")
+                self.scheduleAutoStartCheck(trigger: "网络状态变化")
             }
         }
         wifiPathMonitor.start(queue: DispatchQueue(label: "MoTou.wifiPath"))
@@ -238,14 +246,12 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         navigationController?.setNavigationBarHidden(true, animated: false)
-        controllerSnapshot = handlebar.currentSnapshot()
         tryAutoFillSSIDIfEmpty()
         refreshAllUI()
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        becomeFirstResponder()
         maybeShowFirstLaunchGuideOnLaunch()
         scheduleAutoStartCheck(trigger: "进入页面")
     }
@@ -255,19 +261,9 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         networkStartupTask?.cancel()
         autoStartWorkItem?.cancel()
         cancelWiFiLeaveStopTimer()
-        handlebar.stop()
+        easyConnBLE.stop()
+        eryaBLE.stop()
         NotificationCenter.default.removeObserver(self)
-    }
-
-    // Hardware Bluetooth HID keyboard / handlebar key fallback
-    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if running && handlebar.handlePressesBegan(presses) { return }
-        super.pressesBegan(presses, with: event)
-    }
-
-    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if running && handlebar.handlePressesEnded(presses) { return }
-        super.pressesEnded(presses, with: event)
     }
 
     private func loadPersistedSettings() {
@@ -295,6 +291,12 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         }
         isCustomResolutionEnabled = customEnabled ?? false
         isPhoneMirrorMode = d.bool(forKey: "motouPhoneMirrorModeV1")
+        if let rawRot = d.object(forKey: "motouMirrorRotationV1") as? Int,
+           let rot = SiqiMirrorRotation(rawValue: rawRot) {
+            mirrorRotation = rot
+        } else {
+            mirrorRotation = .auto
+        }
         if let rawIcon = d.object(forKey: "siqiIconSizePresetV2") as? Int,
            let preset = SiqiIconSizePreset(rawValue: rawIcon) {
             selectedIconPreset = preset
@@ -318,10 +320,12 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         if (1...65535).contains(vp) { eryaVideoPort = UInt16(vp) }
         let cp = d.integer(forKey: "eryaControlPort")
         if (1...65535).contains(cp) { eryaControlPort = UInt16(cp) }
+        eryaUseTcpControl = d.object(forKey: "eryaUseTcpControl") as? Bool ?? true
+        eryaUseTcpVideo = d.object(forKey: "eryaUseTcpVideo") as? Bool ?? true
         SiqiWiFiPresetStore.shared.reload()
     }
 
-    // MARK: - UI Construction (Android 摩投 3-card layout)
+    // MARK: - UI Construction (Streamlined 2-card layout)
 
     private func buildUI() {
         scrollView.translatesAutoresizingMaskIntoConstraints = false
@@ -353,9 +357,8 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         contentStack.addArrangedSubview(buildHeaderBar())
         contentStack.addArrangedSubview(buildClusterCard())
         contentStack.addArrangedSubview(buildCarPlayCard())
-        contentStack.addArrangedSubview(buildControllerCard())
 
-        let footer = SiqiStyle.makeSecondaryLabel("车型预设、画面参数、息屏骑行与开源致谢已整合至右上角「设置」", size: 12)
+        let footer = SiqiStyle.makeSecondaryLabel("车型协议、自定义分辨率、日志诊断与开源致谢已整合至右上角「设置」", size: 12)
         footer.textAlignment = .center
         contentStack.addArrangedSubview(footer)
     }
@@ -367,15 +370,27 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         titleLabel.textColor = SiqiStyle.textPrimary
 
         let subLabel = SiqiStyle.makeSecondaryLabel("无线 CarPlay 仪表互联", size: 13)
+        subLabel.numberOfLines = 1
+        subLabel.lineBreakMode = .byTruncatingTail
         let titleCol = UIStackView(arrangedSubviews: [titleLabel, subLabel])
         titleCol.axis = .vertical
         titleCol.spacing = 2
+        titleCol.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        titleCol.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let spacer = UIView()
+        spacer.setContentHuggingPriority(.fittingSizeLevel, for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.fittingSizeLevel, for: .horizontal)
+
+        headerStatusChip.setContentHuggingPriority(.required, for: .horizontal)
+        headerStatusChip.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         settingsButton.setContentHuggingPriority(.required, for: .horizontal)
-        settingsButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 70).isActive = true
+        settingsButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        settingsButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 66).isActive = true
         settingsButton.addAction(UIAction { [weak self] _ in self?.openSettings() }, for: .touchUpInside)
 
-        let row = UIStackView(arrangedSubviews: [titleCol, headerStatusChip, settingsButton])
+        let row = UIStackView(arrangedSubviews: [titleCol, spacer, headerStatusChip, settingsButton])
         row.axis = .horizontal
         row.alignment = .center
         row.spacing = 10
@@ -470,6 +485,37 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         }, for: .touchUpInside)
         card.stack.addArrangedSubview(connectWiFiButton)
 
+        easyConnBleBox.axis = .vertical
+        easyConnBleBox.spacing = 6
+        easyConnBleBox.isHidden = true
+        easyConnWakeButton.addAction(UIAction { [weak self] _ in
+            self?.triggerEasyConnBleWake()
+        }, for: .touchUpInside)
+        easyConnBleBox.addArrangedSubview(easyConnBleStatusLabel)
+        easyConnBleBox.addArrangedSubview(easyConnWakeButton)
+        card.stack.addArrangedSubview(easyConnBleBox)
+
+        eryaConnectBox.axis = .vertical
+        eryaConnectBox.spacing = 6
+        eryaConnectBox.isHidden = true
+        eryaBleButton.addAction(UIAction { [weak self] _ in
+            self?.triggerEryaBleBootstrap()
+        }, for: .touchUpInside)
+        eryaQrButton.addAction(UIAction { [weak self] _ in
+            self?.showEryaQrActions()
+        }, for: .touchUpInside)
+        eryaHotspotButton.addAction(UIAction { [weak self] _ in
+            self?.showEryaHotspotConfigAlert(resumeBleAfterSave: false)
+        }, for: .touchUpInside)
+        let eryaSubRow = UIStackView(arrangedSubviews: [eryaQrButton, eryaHotspotButton])
+        eryaSubRow.axis = .horizontal
+        eryaSubRow.distribution = .fillEqually
+        eryaSubRow.spacing = 8
+        eryaConnectBox.addArrangedSubview(eryaStatusLabel)
+        eryaConnectBox.addArrangedSubview(eryaBleButton)
+        eryaConnectBox.addArrangedSubview(eryaSubRow)
+        card.stack.addArrangedSubview(eryaConnectBox)
+
         wifiPresetsButton.addAction(UIAction { [weak self] _ in
             self?.openWiFiPresetsFromHome()
         }, for: .touchUpInside)
@@ -510,6 +556,30 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         configureMirrorPickerRow()
         card.stack.addArrangedSubview(mirrorPickerRow)
 
+        // Live Mirror Rotation Control (visible in Phone Mirror mode; takes effect immediately without restart)
+        mirrorRotationBox.axis = .vertical
+        mirrorRotationBox.spacing = 6
+        mirrorRotationBox.isHidden = true
+        let rotHint = SiqiStyle.makeSecondaryLabel("镜像旋转方向（横屏若颠倒可直接点「翻转180°」立即生效）", size: 11.5)
+        mirrorRotationBox.addArrangedSubview(rotHint)
+        mirrorRotationButtons = SiqiMirrorRotation.allCases.map { rot in
+            let btn = SiqiButton(title: rot.title, variant: .segmented(selected: rot == mirrorRotation), fontSize: 12, height: 36)
+            btn.addAction(UIAction { [weak self] _ in
+                guard let self else { return }
+                UISelectionFeedbackGenerator().selectionChanged()
+                self.mirrorRotation = rot
+                self.log("切换手机镜像旋转方向：\(rot.title)")
+                self.refreshHeaderAndCarPlayCard()
+            }, for: .touchUpInside)
+            return btn
+        }
+        let rotRow = UIStackView(arrangedSubviews: mirrorRotationButtons)
+        rotRow.axis = .horizontal
+        rotRow.distribution = .fillEqually
+        rotRow.spacing = 6
+        mirrorRotationBox.addArrangedSubview(rotRow)
+        card.stack.addArrangedSubview(mirrorRotationBox)
+
         mirrorGuideButton.addAction(UIAction { [weak self] _ in
             self?.showPhoneMirrorGuide()
         }, for: .touchUpInside)
@@ -540,29 +610,6 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         controlBar.isHidden = true
         card.stack.addArrangedSubview(controlBar)
 
-        return card
-    }
-
-    private func buildControllerCard() -> SiqiCardView {
-        let card = SiqiCardView()
-        card.stack.spacing = 8
-
-        let topRow = UIStackView(arrangedSubviews: [SiqiStyle.makeKicker("3 · 蓝牙按键控制器"), UIView(), controllerChip])
-        topRow.alignment = .center
-        card.stack.addArrangedSubview(topRow)
-
-        controllerNameLabel.font = .systemFont(ofSize: 19, weight: .bold)
-        controllerNameLabel.textColor = SiqiStyle.textPrimary
-        controllerNameLabel.numberOfLines = 0
-        card.stack.addArrangedSubview(controllerNameLabel)
-        card.stack.addArrangedSubview(controllerKeyLogLabel)
-
-        pairControllerButton.addAction(UIAction { [weak self] _ in
-            self?.showBluetoothConnectionGuide()
-        }, for: .touchUpInside)
-
-        card.stack.setCustomSpacing(12, after: controllerKeyLogLabel)
-        card.stack.addArrangedSubview(pairControllerButton)
         return card
     }
 
@@ -672,19 +719,316 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             self.sessionDescLabel.text = "诊断提示：\(report.headline)\n可进「设置 › 诊断日志与分析」查看原因并导出日志发给作者排查。"
         }
 
-        handlebar.onLog = { [weak self] in self?.log($0) }
-        handlebar.onAction = { [weak self] action, _ in
-            guard let self, self.running else { return }
-            self.receiver.press(action.carPlayControl)
-        }
-        handlebar.onSnapshotChanged = { [weak self] snap in
-            guard let self else { return }
-            self.controllerSnapshot = snap
-            self.refreshControllerCard()
-        }
-
         controlBrowser.onLog = { [weak self] in self?.log($0) }
         keepAlive.onLog = { [weak self] in self?.log($0) }
+
+        eryaBLE.onLog = { [weak self] msg in
+            self?.log("[尔雅BLE] \(msg)")
+        }
+        eryaBLE.onStatus = { [weak self] status in
+            guard let self else { return }
+            self.eryaStatusLabel.text = "尔雅建链：\(status)"
+            self.refreshClusterCard()
+        }
+        eryaBLE.onNeedHotspotCredentials = { [weak self] in
+            self?.showEryaHotspotConfigAlert(resumeBleAfterSave: true)
+        }
+        eryaBLE.onEndpointReady = { [weak self] ip, vPort, cPort, tcpCtrl, tcpVid in
+            guard let self else { return }
+            self.koveTargetIP = ip
+            self.eryaVideoPort = vPort
+            self.eryaControlPort = cPort
+            self.eryaUseTcpControl = tcpCtrl
+            self.eryaUseTcpVideo = tcpVid
+            self.receiver.hintEryaEndpoint(
+                ip: ip,
+                videoPort: vPort,
+                controlPort: cPort,
+                useTcpControl: tcpCtrl,
+                useTcpVideo: tcpVid
+            )
+            self.mirrorReceiver.hintEryaEndpoint(
+                ip: ip,
+                videoPort: vPort,
+                controlPort: cPort,
+                useTcpControl: tcpCtrl,
+                useTcpVideo: tcpVid
+            )
+            self.log("尔雅仪表建链就绪：\(ip):\(vPort) (ctrl=\(tcpCtrl ? "\(cPort)" : "off"), video=\(tcpVid ? "TCP" : "UDP"))")
+            self.refreshClusterCard()
+            self.scheduleAutoStartCheck(trigger: "尔雅蓝牙建链完成")
+        }
+
+        easyConnBLE.onLog = { [weak self] msg in
+            self?.log("[亿联BLE] \(msg)")
+        }
+        easyConnBLE.onState = { [weak self] status in
+            guard let self else { return }
+            self.easyConnBleStatusLabel.text = "亿联蓝牙组网：\(status)"
+            self.refreshClusterCard()
+        }
+        easyConnBLE.onDashIPDiscovered = { [weak self] ip in
+            guard let self else { return }
+            self.receiver.hintEasyConnDashIP(ip)
+            self.mirrorReceiver.hintEasyConnDashIP(ip)
+        }
+        easyConnBLE.onDashWiFiReady = { [weak self] ssid, pwd, isP2P, joinResult in
+            guard let self else { return }
+            let store = SiqiWiFiPresetStore.shared
+            let existing = store.presets.first { $0.ssid == ssid }
+            let preset = SiqiWiFiPreset(
+                id: existing?.id ?? UUID(),
+                name: existing?.name ?? "亿联仪表 (\(ssid))",
+                ssid: ssid,
+                password: pwd,
+                isOpenNetwork: pwd.isEmpty,
+                wifiChannel: existing?.wifiChannel ?? 36
+            )
+            store.upsert(preset, selectAfterSave: true)
+            self.wifiSSIDField.text = ssid
+            self.updateWiFiSpaceWarning(for: ssid)
+            if !pwd.isEmpty {
+                UIPasteboard.general.string = pwd
+            }
+            self.refreshClusterCard()
+            switch joinResult {
+            case .success:
+                self.scheduleAutoStartCheck(trigger: "亿联蓝牙自动连入 Wi-Fi")
+            case .failure:
+                let modeLabel = isP2P ? "Wi-Fi Direct 热点" : "仪表 Wi-Fi 热点"
+                let pwdLine = pwd.isEmpty ? "开放网络（无密码）" : "密码：\(pwd)（已自动复制）"
+                let alert = UIAlertController(
+                    title: "已唤醒亿联\(modeLabel)",
+                    message: "摩投已通过蓝牙直接唤醒仪表 Wi-Fi（无需打开亿联 App）：\n\n热点名称：\(ssid)\n\(pwdLine)\n\n请前往系统「设置 › 无线局域网」点击连接后返回摩投即可。",
+                    preferredStyle: .alert
+                )
+                alert.addAction(UIAlertAction(title: "前往系统 Wi-Fi 设置", style: .default) { _ in
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                })
+                alert.addAction(UIAlertAction(title: "知道了", style: .cancel))
+                if self.presentedViewController == nil {
+                    self.present(alert, animated: true)
+                }
+            }
+        }
+        easyConnBLE.onNeedPhoneHotspot = { [weak self] in
+            self?.showPhoneHotspotPromptForEasyConn()
+        }
+        syncBleLifecycles()
+    }
+
+    private func syncBleLifecycles() {
+        if selectedBikePreset.transport == .easyConn {
+            easyConnBLE.startOrTriggerWake()
+        } else {
+            easyConnBLE.stop()
+        }
+        if selectedBikePreset.transport != .erya {
+            eryaBLE.stop()
+        }
+    }
+
+    private func triggerEryaBleBootstrap() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        let savedCfg = eryaBLE.savedQrConfig
+        if savedCfg?.mode == .dashAP {
+            eryaBLE.startProvisioning(config: savedCfg, allowAutoBleScan: true)
+            return
+        }
+        if eryaBLE.hotspotPassword.isEmpty {
+            showEryaHotspotConfigAlert(resumeBleAfterSave: true)
+            return
+        }
+        eryaStatusLabel.text = "尔雅建链：正在扫描 0xAAA0 蓝牙引导…"
+        eryaBLE.startProvisioning(config: savedCfg, allowAutoBleScan: true)
+    }
+
+    private func showEryaQrActions() {
+        let sheet = UIAlertController(
+            title: "凯越尔雅仪表二维码",
+            message: eryaBLE.savedQrConfig.map { "已保存：\($0.summary)" } ?? "支持扫描或粘贴 450RR 曼岛二代及凯越全系尔雅仪表二维码 URL",
+            preferredStyle: .actionSheet
+        )
+        sheet.addAction(UIAlertAction(title: "打开相机扫描二维码", style: .default) { [weak self] _ in
+            guard let self else { return }
+            let scanner = KoveQrScannerViewController()
+            scanner.modalPresentationStyle = .fullScreen
+            scanner.onScanned = { [weak self] raw in
+                self?.applyEryaQrUrl(raw)
+            }
+            self.present(scanner, animated: true)
+        })
+        sheet.addAction(UIAlertAction(title: "粘贴 / 输入二维码链接", style: .default) { [weak self] _ in
+            self?.showEryaQrPasteAlert()
+        })
+        if !eryaBLE.savedQrUrl.isEmpty {
+            sheet.addAction(UIAlertAction(title: "清除已保存二维码", style: .destructive) { [weak self] _ in
+                self?.eryaBLE.savedQrUrl = ""
+                self?.eryaStatusLabel.text = "已清除保存的二维码，可重新扫描或直接蓝牙搜索 0xAAA0"
+                self?.refreshClusterCard()
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
+        if let pop = sheet.popoverPresentationController {
+            pop.sourceView = eryaQrButton
+            pop.sourceRect = eryaQrButton.bounds
+        }
+        present(sheet, animated: true)
+    }
+
+    private func showEryaQrPasteAlert() {
+        let alert = UIAlertController(
+            title: "粘贴凯越仪表二维码链接",
+            message: "支持形如 https://kovelink.kovemoto.com/kove?device=KY_xxxx_BLE&IP=...&port1=11111&port2=11113 的链接：",
+            preferredStyle: .alert
+        )
+        alert.addTextField { [weak self] tf in
+            tf.placeholder = "https://kovelink.kovemoto.com/kove?..."
+            tf.autocorrectionType = .no
+            tf.autocapitalizationType = .none
+            tf.clearButtonMode = .whileEditing
+            let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if KoveEryaProtocol.parseQrUrl(clip) != nil {
+                tf.text = clip
+            } else {
+                tf.text = self?.eryaBLE.savedQrUrl
+            }
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "解析并建链", style: .default) { [weak self, weak alert] _ in
+            let raw = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            self?.applyEryaQrUrl(raw)
+        })
+        present(alert, animated: true)
+    }
+
+    private func applyEryaQrUrl(_ raw: String) {
+        guard let cfg = KoveEryaProtocol.parseQrUrl(raw) else {
+            let err = UIAlertController(
+                title: "未能识别凯越二维码",
+                message: "请确认扫描或粘贴的是凯越仪表投屏界面的二维码链接（需包含 device / name / ssid / IP 参数）。",
+                preferredStyle: .alert
+            )
+            err.addAction(UIAlertAction(title: "知道了", style: .default))
+            present(err, animated: true)
+            return
+        }
+        eryaBLE.savedQrUrl = raw
+        eryaVideoPort = cfg.videoPort
+        eryaControlPort = cfg.controlPort
+        if !cfg.ip.isEmpty {
+            koveTargetIP = cfg.ip
+        }
+        if cfg.mode == .dashAP && !cfg.ssid.isEmpty {
+            let store = SiqiWiFiPresetStore.shared
+            let existing = store.presets.first { $0.ssid == cfg.ssid }
+            let preset = SiqiWiFiPreset(
+                id: existing?.id ?? UUID(),
+                name: existing?.name ?? "凯越尔雅 (\(cfg.ssid))",
+                ssid: cfg.ssid,
+                password: cfg.pwd,
+                isOpenNetwork: cfg.pwd.isEmpty,
+                wifiChannel: existing?.wifiChannel ?? 36
+            )
+            store.upsert(preset, selectAfterSave: true)
+            wifiSSIDField.text = cfg.ssid
+            updateWiFiSpaceWarning(for: cfg.ssid)
+        }
+        if selectedBikePreset.transport != .erya {
+            selectedBikePreset = (cfg.mode == .bleBootstrap) ? .kove450RRMandao2 : .koveErya
+        }
+        log("解析凯越二维码成功：\(cfg.summary)")
+        refreshAllUI()
+        if cfg.mode == .bleBootstrap && eryaBLE.hotspotPassword.isEmpty {
+            showEryaHotspotConfigAlert(resumeBleAfterSave: true)
+        } else {
+            eryaBLE.startProvisioning(config: cfg, allowAutoBleScan: true)
+        }
+    }
+
+    private func showEryaHotspotConfigAlert(resumeBleAfterSave: Bool) {
+        guard presentedViewController == nil else { return }
+        let modeNote = eryaBLE.iosPlatformByte == 0x00 ? "当前平台字节：0x00（Android兼容）" : "当前平台字节：0x01（iOS默认）"
+        let alert = UIAlertController(
+            title: "配置 iPhone 个人热点（450RR 曼岛二代）",
+            message: "请先前往 iPhone「设置 › 个人热点」打开「允许其他人加入」（若 5G 热点连不上可打开「最大兼容性」），再填入热点名与密码，摩投会通过蓝牙 0xAAA0 发给仪表自动连接。\n\n\(modeNote)",
+            preferredStyle: .alert
+        )
+        alert.addTextField { [weak self] tf in
+            tf.placeholder = "iPhone 个人热点名称（如 iPhone）"
+            tf.text = self?.eryaBLE.hotspotSSID
+            tf.autocorrectionType = .no
+        }
+        alert.addTextField { [weak self] tf in
+            tf.placeholder = "iPhone 个人热点密码（至少 8 位）"
+            tf.text = self?.eryaBLE.hotspotPassword
+            tf.autocorrectionType = .no
+            tf.autocapitalizationType = .none
+        }
+        let saveAndApply: (UInt8) -> Void = { [weak self, weak alert] platformByte in
+            guard let self else { return }
+            let ssid = alert?.textFields?[0].text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let pwd = alert?.textFields?[1].text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !ssid.isEmpty else { return }
+            self.eryaBLE.hotspotSSID = ssid
+            self.eryaBLE.hotspotPassword = pwd
+            self.eryaBLE.iosPlatformByte = platformByte
+            self.log("已保存尔雅个人热点凭据：SSID=\(ssid), platformByte=0x\(String(format: "%02X", platformByte))")
+            self.refreshClusterCard()
+            if resumeBleAfterSave {
+                if self.eryaBLE.savedQrConfig != nil {
+                    self.eryaBLE.continueWithUpdatedHotspotCredentials()
+                } else {
+                    self.eryaBLE.startProvisioning(config: nil, allowAutoBleScan: true)
+                }
+            }
+        }
+        alert.addAction(UIAlertAction(title: resumeBleAfterSave ? "保存并蓝牙建链" : "保存（iOS默认 0x01）", style: .default) { _ in
+            saveAndApply(0x01)
+        })
+        alert.addAction(UIAlertAction(title: "保存（兼容字节 0x00）", style: .default) { _ in
+            saveAndApply(0x00)
+        })
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func triggerEasyConnBleWake() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        easyConnBleStatusLabel.text = "亿联蓝牙组网：正在扫描并唤醒亿联仪表 Wi-Fi…"
+        easyConnBLE.startOrTriggerWake()
+    }
+
+    private func showPhoneHotspotPromptForEasyConn() {
+        guard presentedViewController == nil else { return }
+        let savedSsid = UserDefaults.standard.string(forKey: "motouPersonalHotspotSSID") ?? UIDevice.current.name
+        let savedPwd = UserDefaults.standard.string(forKey: "motouPersonalHotspotPWD") ?? ""
+        let alert = UIAlertController(
+            title: "亿联仪表请求连接 iPhone 个人热点",
+            message: "请先在 iPhone「设置 › 个人热点」打开「允许其他人加入」（建议打开最大兼容性），然后填写您的热点名与密码，摩投将通过蓝牙发给仪表自动连入：",
+            preferredStyle: .alert
+        )
+        alert.addTextField { tf in
+            tf.placeholder = "iPhone 个人热点名称"
+            tf.text = savedSsid
+        }
+        alert.addTextField { tf in
+            tf.placeholder = "个人热点密码"
+            tf.text = savedPwd
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "发送给仪表", style: .default) { [weak self] _ in
+            guard let self else { return }
+            let ssid = alert.textFields?[0].text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let pwd = alert.textFields?[1].text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !ssid.isEmpty else { return }
+            UserDefaults.standard.set(ssid, forKey: "motouPersonalHotspotSSID")
+            UserDefaults.standard.set(pwd, forKey: "motouPersonalHotspotPWD")
+            self.easyConnBLE.sendPhoneHotspotCredentials(ssid: ssid, password: pwd)
+        })
+        present(alert, animated: true)
     }
 
     private func loadIdentity() {
@@ -710,11 +1054,11 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
     private func refreshAllUI() {
         refreshClusterCard()
         refreshHeaderAndCarPlayCard()
-        refreshControllerCard()
     }
 
     private func refreshClusterCard() {
-        let wifiIP = ReceiverConfiguration.wifiIPv4Address()
+        let wifiIP = ReceiverConfiguration.hotspotOrWiFiIPv4Address()
+        let transport = selectedBikePreset.transport
 
         if running && clusterSnapshot.videoActive {
             clusterChip.apply(text: "投屏中", color: SiqiStyle.success)
@@ -727,33 +1071,82 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
                 clusterStatsLabel.text = "输出 \(liveStreamSize.width)×\(liveStreamSize.height) @ 30 FPS · 已推 \(clusterSnapshot.framesStreamed) 帧（\(kb) KB）"
                 clusterStatsLabel.isHidden = false
             } else {
-                clusterStatsLabel.text = "视频通道已连接，等待 CarPlay 首帧…"
+                clusterStatsLabel.text = "视频通道已连接，等待画面首帧…"
                 clusterStatsLabel.isHidden = false
             }
         } else if running && clusterSnapshot.controlConnected {
             clusterChip.apply(text: "已连接", color: SiqiStyle.accent)
             clusterTitleLabel.text = "车机仪表已握手"
             clusterTitleLabel.textColor = SiqiStyle.accent
-            clusterDescLabel.text = "已与车机建立互联（17818），请在仪表端打开投屏界面"
+            clusterDescLabel.text = transport == .erya
+                ? "已连上尔雅控制通道（\(koveTargetIP):\(eryaControlPort)），正在建立视频通道…"
+                : "已与车机建立互联，请在仪表端打开投屏界面"
             clusterStatsLabel.isHidden = true
         } else if running {
             clusterChip.apply(text: "监听中", color: SiqiStyle.warning)
-            clusterTitleLabel.text = "等待思骑仪表接入"
+            let ipInfo = wifiIP.map { "本机局域网 IP：\($0)" } ?? "等待 Wi-Fi / 个人热点"
+            switch transport {
+            case .thinkerRide:
+                clusterTitleLabel.text = "等待思骑仪表接入"
+                clusterDescLabel.text = "服务已监听 17818 / 15457 / 15456 · \(ipInfo)"
+            case .easyConn:
+                clusterTitleLabel.text = "等待亿联仪表接入"
+                clusterDescLabel.text = "正在探测/连接亿联仪表 · \(ipInfo)"
+            case .yunmo:
+                clusterTitleLabel.text = "等待 625X 仪表接入"
+                clusterDescLabel.text = "目标 \(koveTargetIP):8200 · \(ipInfo)"
+            case .erya:
+                clusterTitleLabel.text = "等待凯越尔雅仪表握手"
+                let protoTag = eryaUseTcpVideo ? "TCP" : "UDP"
+                clusterDescLabel.text = "目标 \(koveTargetIP):\(eryaVideoPort) (\(protoTag)) · \(ipInfo)"
+            }
             clusterTitleLabel.textColor = SiqiStyle.textPrimary
-            let ipInfo = wifiIP.map { "本机 Wi-Fi IP：\($0)" } ?? "等待 Wi-Fi 地址"
-            clusterDescLabel.text = "服务已监听 17818 / 15457 / 15456 · \(ipInfo)"
             clusterStatsLabel.isHidden = true
         } else {
             clusterChip.apply(text: "待机", color: SiqiStyle.textSecondary)
-            clusterTitleLabel.text = "等待思骑仪表接入"
             clusterTitleLabel.textColor = SiqiStyle.textPrimary
-            if let wifiIP {
-                clusterDescLabel.text = "手机 Wi-Fi 已就绪（\(wifiIP)），直接点击下方启动无线 CarPlay 即可"
-            } else {
-                clusterDescLabel.text = "请开启车辆电源并连接思骑仪表 Wi-Fi（默认密码 12345678）"
+            switch transport {
+            case .erya:
+                clusterTitleLabel.text = selectedBikePreset == .kove450RRMandao2 ? "450RR 曼岛二代（尔雅 H.264）" : "凯越尔雅仪表（实验）"
+                if let wifiIP {
+                    clusterDescLabel.text = "本机网络已就绪（\(wifiIP)），目标仪表 \(koveTargetIP):\(eryaVideoPort)；首次请先点下方「蓝牙引导建链」或扫码，再启动投屏"
+                } else {
+                    clusterDescLabel.text = "请先开启 iPhone「个人热点」或连入仪表热点，再点下方「蓝牙引导建链」或扫描仪表二维码"
+                }
+            case .easyConn:
+                clusterTitleLabel.text = "等待亿联仪表接入"
+                clusterDescLabel.text = wifiIP.map { "手机 Wi-Fi 已就绪（\($0)），直接点击下方启动即可" }
+                    ?? "亿联仪表断电重启后可直接点下方「蓝牙唤醒」开启并连接仪表 Wi-Fi，无需先开亿联 App"
+            case .yunmo:
+                clusterTitleLabel.text = "等待 625X 仪表接入"
+                clusterDescLabel.text = wifiIP.map { "手机 Wi-Fi 已就绪（\($0)），目标网关 \(koveTargetIP):8200，点下方启动即可" }
+                    ?? "请连接 625X 仪表热点后点击下方启动投屏"
+            case .thinkerRide:
+                clusterTitleLabel.text = "等待思骑仪表接入"
+                clusterDescLabel.text = wifiIP.map { "手机 Wi-Fi 已就绪（\($0)），直接点下方启动即可（请勿先打开凯越/思骑官方 App）" }
+                    ?? "请开启车辆电源并连接思骑仪表 Wi-Fi（默认密码 12345678，请勿先开官方 App）"
             }
             clusterStatsLabel.isHidden = true
         }
+
+        let isEasyConn = (transport == .easyConn)
+        let isErya = (transport == .erya)
+        let isMandao2Hotspot = (selectedBikePreset == .kove450RRMandao2)
+        easyConnBleBox.isHidden = !isEasyConn
+        if isEasyConn {
+            easyConnBleStatusLabel.text = "亿联蓝牙组网：\(easyConnBLE.lastStatus)"
+        }
+        eryaConnectBox.isHidden = !isErya
+        if isErya {
+            let qrHint = eryaBLE.savedQrConfig.map { " · \($0.summary)" } ?? ""
+            let hotspotHint = eryaBLE.hotspotPassword.isEmpty ? "未填热点密码" : "热点 \(eryaBLE.hotspotSSID)"
+            eryaStatusLabel.text = "尔雅建链：\(eryaBLE.statusText)（\(hotspotHint)\(qrHint)）"
+        }
+
+        wifiSSIDField.isHidden = isMandao2Hotspot
+        wifiSpaceWarningRow.isHidden = isMandao2Hotspot || !Self.containsSpace(wifiSSIDField.text ?? clusterWiFiSSID)
+        connectWiFiButton.isHidden = isMandao2Hotspot
+        wifiPresetsButton.isHidden = isMandao2Hotspot
 
         let showGuide = running && (clusterSnapshot.controlConnected || clusterSnapshot.videoActive || displayedVideo || mirrorBroadcastActive)
         clusterGuideBanner.isHidden = !showGuide
@@ -839,6 +1232,10 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
 
         if isPhoneMirrorMode {
             card2KickerLabel.text = "2 · 手机整屏镜像"
+            mirrorRotationBox.isHidden = false
+            for (idx, btn) in mirrorRotationButtons.enumerated() {
+                btn.apply(variant: .segmented(selected: idx == mirrorRotation.rawValue))
+            }
             mirrorGuideButton.isHidden = false
             mirrorPickerRow.isHidden = !mirrorSessionActive
             if mirrorSessionActive {
@@ -846,7 +1243,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
                 sessionTitleLabel.text = mirrorBroadcastActive ? "手机屏幕镜像正在推流到仪表" : "本地镜像接收已开启，请点下方屏幕直播按钮"
                 sessionTitleLabel.textColor = mirrorBroadcastActive ? SiqiStyle.success : SiqiStyle.warning
                 sessionDescLabel.text = mirrorBroadcastActive
-                    ? "当前画面按「\(activePresetShortSummary)」实时同步，切回高德/百度地图即可使用。"
+                    ? "当前画面按「\(activePresetShortSummary)」· 旋转「\(mirrorRotation.title)」实时同步，切回高德/百度地图即可使用。"
                     : "点击上方系统圆圈按钮，在列表选择「摩投镜像 → 开始直播」即可投送整个手机屏幕。"
                 startButton.isEnabled = true
                 startButton.setTitle("停止手机镜像", for: .normal)
@@ -855,7 +1252,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
                 headerStatusChip.apply(text: "镜像就绪", color: SiqiStyle.success)
                 sessionTitleLabel.text = "手机整屏镜像就绪（高德/任意 App）"
                 sessionTitleLabel.textColor = SiqiStyle.textPrimary
-                sessionDescLabel.text = "连上仪表 Wi-Fi 后点下方按钮，按「\(activePresetShortSummary)」把整个 iPhone 屏幕镜像到仪表。"
+                sessionDescLabel.text = "连上仪表 Wi-Fi 后点下方按钮，按「\(activePresetShortSummary)」· 旋转「\(mirrorRotation.title)」把整个 iPhone 屏幕镜像到仪表。"
                 startButton.isEnabled = true
                 startButton.setTitle("开启镜像接收", for: .normal)
                 startButton.apply(variant: .primary)
@@ -866,6 +1263,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         }
 
         card2KickerLabel.text = "2 · 本机 CARPLAY"
+        mirrorRotationBox.isHidden = true
         mirrorGuideButton.isHidden = true
         mirrorPickerRow.isHidden = true
 
@@ -917,27 +1315,6 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         refreshFrameButton.isEnabled = running
     }
 
-    private func refreshControllerCard() {
-        let snap = controllerSnapshot
-        if snap.connected {
-            controllerNameLabel.text = snap.controllerName ?? "蓝牙按键控制器"
-            controllerNameLabel.textColor = SiqiStyle.success
-            controllerChip.apply(text: "已连接", color: SiqiStyle.success)
-        } else {
-            controllerNameLabel.text = "未检测到蓝牙按键控制器"
-            controllerNameLabel.textColor = SiqiStyle.textPrimary
-            controllerChip.apply(text: "未连接", color: SiqiStyle.textSecondary)
-        }
-
-        if let last = snap.lastActionSummary {
-            controllerKeyLogLabel.text = last
-            controllerKeyLogLabel.textColor = SiqiStyle.accent
-        } else {
-            controllerKeyLogLabel.text = "支持蓝牙手把方向键 / 游戏手柄（上 / 下 / 确认 / 返回 / 长按 Siri）"
-            controllerKeyLogLabel.textColor = SiqiStyle.textSecondary
-        }
-    }
-
     // MARK: - Start / Stop Session & Shortcuts Automation
 
     func handleIncomingURL(_ url: URL) {
@@ -959,8 +1336,16 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
                 refreshHeaderAndCarPlayCard()
                 return
             }
-            if let address = ReceiverConfiguration.wifiIPv4Address() {
-                if !clusterWiFiSSID.isEmpty && !Self.containsSpace(clusterWiFiSSID) {
+            if let address = ReceiverConfiguration.hotspotOrWiFiIPv4Address() {
+                if selectedBikePreset.transport == .erya && ReceiverConfiguration.wifiIPv4Address() == nil {
+                    startSessionWithResolvedWiFi(
+                        address: address,
+                        ssid: eryaBLE.hotspotSSID,
+                        password: eryaBLE.hotspotPassword,
+                        channel: 36,
+                        identity: identity
+                    )
+                } else if !clusterWiFiSSID.isEmpty && !Self.containsSpace(clusterWiFiSSID) {
                     let store = SiqiWiFiPresetStore.shared
                     startSessionWithResolvedWiFi(
                         address: address,
@@ -988,8 +1373,10 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         clearStartupHint()
 
         if isPhoneMirrorMode {
-            guard let address = ReceiverConfiguration.wifiIPv4Address() else {
-                sessionTitleLabel.text = "请先连入仪表 Wi-Fi 热点后再开启镜像"
+            guard let address = ReceiverConfiguration.hotspotOrWiFiIPv4Address() else {
+                sessionTitleLabel.text = selectedBikePreset.transport == .erya
+                    ? "请先开启个人热点并完成蓝牙建链（或连入仪表 Wi-Fi）"
+                    : "请先连入仪表 Wi-Fi 热点后再开启镜像"
                 sessionTitleLabel.textColor = SiqiStyle.danger
                 return
             }
@@ -1001,13 +1388,12 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             refreshHeaderAndCarPlayCard()
             return
         }
-        guard let address = ReceiverConfiguration.wifiIPv4Address() else {
+        guard let address = ReceiverConfiguration.hotspotOrWiFiIPv4Address() else {
             waitForLocalNetwork()
             return
         }
 
-        // 本机 iAP2 无线握手（0x4301）必须携带当前已连接的 Wi-Fi 热点名称。
-        // 优先使用已选预设/输入框的热点名；若为空则尝试系统自动读取，无权限时弹窗引导一次输入并保存预设。
+        // 本机 iAP2 无线握手（0x4301）必须携带当前局域网 Wi-Fi/热点名称。
         resolveSSIDThenStart(address: address, identity: identity)
     }
 
@@ -1044,6 +1430,8 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             koveTargetIP: koveTargetIP,
             eryaVideoPort: eryaVideoPort,
             eryaControlPort: eryaControlPort,
+            eryaUseTcpControl: eryaUseTcpControl,
+            eryaUseTcpVideo: eryaUseTcpVideo,
             siqiStreamWidth: plan.streamWidth,
             siqiStreamHeight: plan.streamHeight,
             customResolutionOverride: isCustomResolutionEnabled,
@@ -1069,6 +1457,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
 
         mirrorReceiver.start(
             configuration: config,
+            mirrorRotation: mirrorRotation,
             onState: { [weak self] msg in
                 self?.log("手机镜像状态：\(msg)")
             },
@@ -1101,7 +1490,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             message:
                 "1. 先在 iPhone 后台彻底关闭「思骑出行 / 凯越官方 App」，并连入仪表 Wi-Fi 热点。\n" +
                 "2. 在卡片 2 切换「手机镜像」→ 点「开启镜像接收」→ 点「开始屏幕直播」圆形按钮并选择「摩投镜像」。\n" +
-                "3. 支持把高德地图、百度地图、微信或任意软件画面按仪表宽高比自适应旋转投送至仪表（横屏时可充满仪表）。\n\n" +
+                "3. 支持把高德地图、百度地图、微信或任意软件画面按仪表宽高比自适应旋转投送至仪表（横屏时可充满仪表）；如遇到特殊应用方向偏转或上下颠倒，可直接点击上方「自动 / 顺90° / 翻转180° / 逆90°」实时调整方向，无需重启直播。\n\n" +
                 "⚠️ 自签安装提示：系统「屏幕直播」扩展需要由 SideStore / AltStore / TrollStore 或个人开发者证书直接签名安装才会出现在列表；若通过 LiveContainer 容器内直接打开 `.ipa`，容器模式不向系统注册扩展，仅可使用左侧「本机 CarPlay」。",
             preferredStyle: .alert
         )
@@ -1126,7 +1515,21 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
               !manualStopSuppressesAutoStart,
               UIApplication.shared.applicationState == .active,
               let identity,
-              let address = ReceiverConfiguration.wifiIPv4Address() else { return }
+              let address = ReceiverConfiguration.hotspotOrWiFiIPv4Address() else { return }
+
+        if selectedBikePreset.transport == .erya && ReceiverConfiguration.wifiIPv4Address() == nil {
+            let hsSsid = eryaBLE.hotspotSSID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !hsSsid.isEmpty else { return }
+            log("检测到个人热点「\(hsSsid)」已就绪（\(trigger)），自动启动本机 CarPlay")
+            startSessionWithResolvedWiFi(
+                address: address,
+                ssid: hsSsid,
+                password: eryaBLE.hotspotPassword,
+                channel: 36,
+                identity: identity
+            )
+            return
+        }
 
         let ssid = (wifiSSIDField.text ?? clusterWiFiSSID).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !ssid.isEmpty, !Self.containsSpace(ssid) else { return }
@@ -1172,6 +1575,19 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
 
     private func resolveSSIDThenStart(address: String, identity: AccessoryIdentity) {
         view.endEditing(true)
+        if selectedBikePreset.transport == .erya && ReceiverConfiguration.wifiIPv4Address() == nil {
+            let hsSsid = eryaBLE.hotspotSSID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !hsSsid.isEmpty {
+                startSessionWithResolvedWiFi(
+                    address: address,
+                    ssid: hsSsid,
+                    password: eryaBLE.hotspotPassword,
+                    channel: 36,
+                    identity: identity
+                )
+                return
+            }
+        }
         let store = SiqiWiFiPresetStore.shared
         let rawInput = wifiSSIDField.text ?? clusterWiFiSSID
         let typedSSID = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1336,6 +1752,8 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             koveTargetIP: koveTargetIP,
             eryaVideoPort: eryaVideoPort,
             eryaControlPort: eryaControlPort,
+            eryaUseTcpControl: eryaUseTcpControl,
+            eryaUseTcpVideo: eryaUseTcpVideo,
             siqiStreamWidth: plan.streamWidth,
             siqiStreamHeight: plan.streamHeight,
             customResolutionOverride: isCustomResolutionEnabled,
@@ -1397,7 +1815,6 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         shownProjectionPromptForSession = false
         cancelWiFiLeaveStopTimer()
         startWiFiLeavePollingIfNeeded()
-        handlebar.setSessionActive(true)
         clusterSnapshot = .idle
         UIApplication.shared.isIdleTimerDisabled = true
         refreshAllUI()
@@ -1437,7 +1854,6 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         shownProjectionPromptForSession = false
         mirrorSessionActive = false
         mirrorBroadcastActive = false
-        handlebar.setSessionActive(false)
         displayedVideo = false
         skippedLocalVideo = false
         sessionHasVehicleButton = false
@@ -1479,7 +1895,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             wifiLeaveStopWorkItem = nil
             return
         }
-        let hasWiFi = ReceiverConfiguration.wifiIPv4Address() != nil
+        let hasWiFi = ReceiverConfiguration.hotspotOrWiFiIPv4Address() != nil
         if hasWiFi || clusterSnapshot.videoActive {
             if wifiLeaveStopWorkItem != nil {
                 wifiLeaveStopWorkItem?.cancel()
@@ -1492,7 +1908,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         log("检测到已离开仪表 Wi-Fi，若 3 分钟内未重连将自动停止释放后台")
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.running, self.isAutoStopOnWiFiLeaveEnabled else { return }
-            guard ReceiverConfiguration.wifiIPv4Address() == nil && !self.clusterSnapshot.videoActive else { return }
+            guard ReceiverConfiguration.hotspotOrWiFiIPv4Address() == nil && !self.clusterSnapshot.videoActive else { return }
             self.log("离开仪表 Wi-Fi 已满 3 分钟，自动停止无线 CarPlay 并释放后台")
             self.stop(userInitiated: false)
         }
@@ -1509,7 +1925,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             for _ in 0..<20 {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard !Task.isCancelled, let self else { return }
-                let address = ReceiverConfiguration.wifiIPv4Address()
+                let address = ReceiverConfiguration.hotspotOrWiFiIPv4Address()
                 if let address, address == candidate, UIApplication.shared.applicationState == .active {
                     self.waitingForNetwork = false
                     self.restartingAutomatically = self.networkRestartCount > 0
@@ -1521,7 +1937,9 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             }
             guard let self else { return }
             self.stop()
-            self.sessionTitleLabel.text = "未获取到仪表 Wi-Fi，请点上方跳转连接"
+            self.sessionTitleLabel.text = self.selectedBikePreset.transport == .erya
+                ? "未检测到个人热点或仪表 Wi-Fi，请开启个人热点后点蓝牙引导"
+                : "未获取到仪表 Wi-Fi，请点上方跳转连接"
             self.sessionTitleLabel.textColor = SiqiStyle.danger
         }
     }
@@ -1535,7 +1953,7 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             for _ in 0..<90 {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard !Task.isCancelled, let self, self.running, !self.displayedVideo else { return }
-                let address = ReceiverConfiguration.wifiIPv4Address()
+                let address = ReceiverConfiguration.hotspotOrWiFiIPv4Address()
                 self.refreshClusterCard()
                 if address == nil { lostAddress = true }
                 if address != candidate { candidate = address; stableSamples = 0 }
@@ -1593,12 +2011,8 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             log("已手动刷新手机镜像关键帧")
         } else {
             receiver.forceSiqiKeyframe()
-            log("已手动刷新思骑仪表关键帧")
+            log("已手动刷新仪表关键帧")
         }
-    }
-
-    func triggerSimulatedKey(_ action: SiqiKeyAction) {
-        handlebar.triggerSimulated(action)
     }
 
     func didUpdateWiFiPresets() {
@@ -1637,16 +2051,6 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
         let alert = UIAlertController(
             title: title,
             message: "受系统限制，应用无法直接跳转系统「无线局域网」页面。\n\n请从屏幕右上角下拉「控制中心」（长按 Wi-Fi 图标）或手动打开系统「设置 › 无线局域网」连接思骑仪表热点，连上后返回本页（开启「自动启动」后可自动拉起，或点击下方「Wi-Fi 预设」切换保存的热点）。",
-            preferredStyle: .alert
-        )
-        alert.addAction(UIAlertAction(title: "知道了", style: .default))
-        present(alert, animated: true)
-    }
-
-    private func showBluetoothConnectionGuide() {
-        let alert = UIAlertController(
-            title: "连接蓝牙按键控制器",
-            message: "受系统限制，应用无法直接跳转系统「蓝牙」页面。\n\n请从屏幕右上角下拉「控制中心」或手动打开系统「设置 › 蓝牙」配对手把蓝牙方向键 / 游戏手柄控制器，配对后返回本页会自动识别。",
             preferredStyle: .alert
         )
         alert.addAction(UIAlertAction(title: "知道了", style: .default))
@@ -1693,11 +2097,11 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             "原因：官方 App 在后台运行会抢占仪表 17818/15457/15456/8200/11111 端口和蓝牙通信，导致无法连接、黑屏或断连。\n\n" +
             "一、选择对应凯越车型：\n" +
             "• 凯越 450RR（思骑仪表）（默认预设，已精调无黑边）\n" +
-            "• 凯越 450RR（亿联仪表）（EasyConn / PXC 自动发现或网关连接）\n" +
-            "• 凯越 450 Rally（需开启蓝牙并在仪表长按上键确认）\n" +
-            "• 凯越 800X（600×1024 竖屏思骑，需蓝牙握手）\n" +
+            "• 凯越 450RR 曼岛二代（尔雅 H.264）（开启 iPhone 个人热点 + 蓝牙 0xAAA0 引导或扫码）\n" +
+            "• 凯越 450RR（亿联仪表）（支持免开亿联 App 蓝牙唤醒）\n" +
+            "• 凯越 450 Rally / 800X（思骑蓝牙握手）\n" +
             "• 凯越 625X（Yunmo Wi-Fi，默认网关 192.168.4.1）\n" +
-            "• 凯越官方仪表 Erya（11111/11113 直连）\n\n" +
+            "• 凯越 App 投屏（实验）（全系尔雅 Dash-AP / BLE / H.264 / JPEG 420&422 / UDP）\n\n" +
             "二、本机 CarPlay 与手机镜像：\n" +
             "1. 车辆通电并在仪表打开投屏页。\n" +
             "2. 到系统「设置 › 无线局域网」连接仪表热点（思骑默认密码 12345678；可在本页保存预设）。\n" +
@@ -1925,7 +2329,6 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
             if isKeepAliveEnabled { keepAlive.start() }
             receiver.forceSiqiKeyframe()
         }
-        controllerSnapshot = handlebar.currentSnapshot()
         tryAutoFillSSIDIfEmpty()
         refreshAllUI()
         evaluateWiFiLeaveAutoStop()
@@ -1934,7 +2337,6 @@ final class ReceiverViewController: UIViewController, SiqiSettingsDelegate {
 
     @objc private func foregrounded() {
         manualStopSuppressesAutoStart = false
-        controllerSnapshot = handlebar.currentSnapshot()
         refreshAllUI()
         if running {
             DispatchQueue.main.async { [weak self] in self?.applyAppearance() }

@@ -36,6 +36,7 @@ public class CarPlayVirtualPipeline {
     private int streamFps = FPS;
     private int streamBitrate = BITRATE;
     private boolean preferVbr = false;
+    private int iFrameIntervalSec = 1;
     private MediaCodec encoder;
     private Surface inputSurface;
     private volatile boolean isRunning = false;
@@ -72,14 +73,19 @@ public class CarPlayVirtualPipeline {
     }
 
     public synchronized Surface start(int width, int height, int fps, int bitrate, boolean preferVbr) throws Exception {
+        return start(width, height, fps, bitrate, preferVbr, 1);
+    }
+
+    public synchronized Surface start(int width, int height, int fps, int bitrate, boolean preferVbr, int iFrameIntervalSec) throws Exception {
         int safeW = Math.max(320, Math.min(1920, (width / 2) * 2));
         int safeH = Math.max(240, Math.min(1200, (height / 2) * 2));
-        int safeFps = Math.max(15, Math.min(30, fps));
-        int safeBitrate = Math.max(800_000, Math.min(4_000_000, bitrate));
+        int safeFps = Math.max(15, Math.min(60, fps));
+        int safeBitrate = Math.max(500_000, Math.min(8_000_000, bitrate));
+        int safeGop = Math.max(1, Math.min(5, iFrameIntervalSec));
         if (isRunning && inputSurface != null && inputSurface.isValid()
                 && this.streamWidth == safeW && this.streamHeight == safeH
                 && this.streamFps == safeFps && this.streamBitrate == safeBitrate
-                && this.preferVbr == preferVbr) {
+                && this.preferVbr == preferVbr && this.iFrameIntervalSec == safeGop) {
             return inputSurface;
         }
         stop();
@@ -89,8 +95,9 @@ public class CarPlayVirtualPipeline {
         this.streamFps = safeFps;
         this.streamBitrate = safeBitrate;
         this.preferVbr = preferVbr;
+        this.iFrameIntervalSec = safeGop;
         Log.i(TAG, "Starting Hardware AVC Offscreen Encoder (" + safeW + "x" + safeH + " @ " + safeFps
-                + "fps, " + (safeBitrate / 1000) + "kbps, " + (preferVbr ? "VBR" : "CBR") + ")...");
+                + "fps, " + (safeBitrate / 1000) + "kbps, gop=" + safeGop + "s, " + (preferVbr ? "VBR" : "CBR") + ")...");
         encoder = configureAvcEncoder();
         inputSurface = encoder.createInputSurface();
         encoder.start();
@@ -133,7 +140,7 @@ public class CarPlayVirtualPipeline {
         format.setInteger(MediaFormat.KEY_BIT_RATE, streamBitrate);
         format.setInteger(MediaFormat.KEY_FRAME_RATE, streamFps);
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameIntervalSec);
         return format;
     }
 

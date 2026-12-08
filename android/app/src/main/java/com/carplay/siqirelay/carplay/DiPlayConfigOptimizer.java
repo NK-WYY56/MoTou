@@ -4,25 +4,19 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.util.Log;
 
-import com.shilapi.xcertplay.SiQiRelayBridge;
-
 /**
- * Configures embedded DiPlay AirPlay parameters directly in-process via SharedPreferences
- * (bike cluster model preset, resolution scale, physical width mm for icon sizing,
- * square-corner full-bleed mode, audio headset routing, and OEM identity).
+ * Configures MoTou motorcycle cluster presets, display layout, custom resolution overrides,
+ * projection source mode (Local CarLife / Phone Mirror), and mirror rotation.
  */
 public class DiPlayConfigOptimizer {
     private static final String TAG = "DiPlayConfigOptimizer";
-    private static final String DIPLAY_PREFS = "xcertplay_airplay";
     private static final String LOCAL_PREF = "carplay_optimizer_prefs";
     private static final String KEY_BIKE_MODEL = "bike_model_preset";
     private static final String KEY_LAST_PROTOCOL_MODEL = "last_protocol_bike_model_v1";
     private static final String KEY_CUSTOM_RESOLUTION_ENABLED = "custom_resolution_enabled_v1";
     private static final String KEY_ICON_MODE = "icon_size_mode";
-    private static final String KEY_DEFAULTS_SEEDED = "defaults_seeded_v7";
-    private static final String KEY_AUDIO_HEADSET_SEEDED = "audio_headset_default_seeded_v1";
-    private static final String KEY_CAR_BLUETOOTH_AUDIO = "car_bluetooth_audio";
     private static final String KEY_SOURCE_MODE = "projection_source_mode_v1";
+    private static final String KEY_MIRROR_ROTATION = "mirror_rotation_mode_v1";
     private static final String KEY_CUSTOM_BIKE_NAME = "custom_bike_name";
     private static final String KEY_CUSTOM_STREAM_W = "custom_stream_w";
     private static final String KEY_CUSTOM_STREAM_H = "custom_stream_h";
@@ -36,10 +30,15 @@ public class DiPlayConfigOptimizer {
     private static final String KEY_ERYA_VIDEO_PORT = "kove_erya_video_port";
     private static final String KEY_ERYA_CONTROL_PORT = "kove_erya_control_port";
 
-    // Projection source modes (keeps wireless CarPlay relay default, adds local CarLife & phone screen mirror)
-    public static final int SOURCE_MODE_CARPLAY = 0;
+    // Projection source modes (pure Android: Local CarLife & Phone Screen Mirror)
     public static final int SOURCE_MODE_CARLIFE = 1;
     public static final int SOURCE_MODE_MIRROR = 2;
+
+    // Phone screen mirror rotation modes (clockwise extra rotation on top of auto-mirror)
+    public static final int MIRROR_ROTATION_AUTO = 0;
+    public static final int MIRROR_ROTATION_90 = 1;
+    public static final int MIRROR_ROTATION_180 = 2;
+    public static final int MIRROR_ROTATION_270 = 3;
 
     // Bike cluster transport protocols
     public static final int TRANSPORT_THINKERRIDE = 0;
@@ -47,7 +46,7 @@ public class DiPlayConfigOptimizer {
     public static final int TRANSPORT_ERYA = 2;
     public static final int TRANSPORT_EASYCONN = 3;
 
-    // Bike cluster model presets (synced with CarWithin Kove vehicle support)
+    // Bike cluster model presets (synced with iOS SiqiBikePreset)
     public static final int MODEL_KOVE_450RR = 0;
     public static final int MODEL_CUSTOM = 1;
     public static final int MODEL_KOVE_450_RALLY = 2;
@@ -56,6 +55,7 @@ public class DiPlayConfigOptimizer {
     public static final int MODEL_KOVE_ERYA = 5;
     public static final int MODEL_KOVE_450RR_EASYCONN = 6;
     public static final int MODEL_GENERIC_EASYCONN = 7;
+    public static final int MODEL_KOVE_450RR_MANDAO2 = 8;
 
     // Icon size presets (on 450RR 2560x1120 base: 1024x448 / 1280x560 / 1536x672, all 16px-aligned)
     public static final int ICON_MODE_XL = 0;       // 40%, 100mm -> Largest icons & lowest latency
@@ -221,7 +221,7 @@ public class DiPlayConfigOptimizer {
                     "推流 " + p.streamWidth + "×" + p.streamHeight
                             + " · 画布 " + p.canvasWidth + "×" + p.canvasHeight
                             + " · 视口 y=" + p.viewportTop + ", h=" + p.viewportHeight,
-                    TRANSPORT_THINKERRIDE, false, false, "", 30,
+                    TRANSPORT_THINKERRIDE, true, false, "", 30,
                     p.streamWidth, p.streamHeight,
                     p.canvasWidth, p.canvasHeight,
                     p.viewportTop, p.viewportHeight,
@@ -275,8 +275,8 @@ public class DiPlayConfigOptimizer {
             new BikePresetSpec(
                     MODEL_KOVE_450RR,
                     "凯越 450RR（思骑仪表）",
-                    "思骑 H.264 · 直角无圆角黑边 · 四边等距留白 · 1:1 图标比例矫正",
-                    TRANSPORT_THINKERRIDE, false, false, "", 30,
+                    "思骑 H.264 + 蓝牙防断连唤醒 · 直角无圆角黑边 · 四边等距留白 · 1:1 图标比例矫正",
+                    TRANSPORT_THINKERRIDE, true, false, "", 30,
                     1280, 640,
                     2560, 1120,
                     78, 484,
@@ -288,7 +288,7 @@ public class DiPlayConfigOptimizer {
             new BikePresetSpec(
                     MODEL_KOVE_450RR_EASYCONN,
                     "凯越 450RR（亿联仪表）",
-                    "亿联 / EasyConn (PXC) H.264 投屏 · 自动发现 _EasyConn._tcp 或网关 10930 探测",
+                    "亿联 / EasyConn (PXC) H.264 投屏 · 支持蓝牙唤醒 Wi-Fi、_EasyConn._tcp 自动发现或网关 10930 探测",
                     TRANSPORT_EASYCONN, false, false, "", 30,
                     1280, 640,
                     1280, 640,
@@ -297,6 +297,19 @@ public class DiPlayConfigOptimizer {
                     true,
                     "KOVE", "Kove", "Kove-450RR-EasyConn",
                     "450RR 亿联仪表已连接！若仪表未自动切屏，请长按左侧手把「上键」或进入仪表「手机互联」页面。"
+            ),
+            new BikePresetSpec(
+                    MODEL_KOVE_450RR_MANDAO2,
+                    "凯越 450RR 曼岛二代（尔雅 H.264）",
+                    "2026 款 450RR 曼岛二代 · 蓝牙 0xAAA0 自动引导 + 5GHz Wi-Fi Direct 热点 + TCP H.264 (640×352 @ 30fps)",
+                    TRANSPORT_ERYA, false, false, "", 30,
+                    640, 352,
+                    1280, 704,
+                    0, 352,
+                    1.000f,
+                    true,
+                    "KOVE", "Kove", "Kove-450RR-Mandao2",
+                    "450RR 曼岛二代已连接！若仪表未自动进入投屏界面，请在仪表菜单进入「导航投屏」或长按左侧手把上键。"
             ),
             new BikePresetSpec(
                     MODEL_GENERIC_EASYCONN,
@@ -326,8 +339,8 @@ public class DiPlayConfigOptimizer {
             ),
             new BikePresetSpec(
                     MODEL_KOVE_800X,
-                    "凯越 800X（实验）",
-                    "ThinkerRide 竖屏 H.264 600×1024 · 需 BLE 通知配对发起投屏",
+                    "凯越 800X（思骑竖屏 600×1024）",
+                    "全系 7 寸竖屏思骑 H.264 (600×1024 · CarLife 720×1280 满屏竖屏) + BLE 握手；亿连仪表请选「通用亿连」",
                     TRANSPORT_THINKERRIDE, true, false, "", 30,
                     600, 1024,
                     600, 1024,
@@ -352,16 +365,16 @@ public class DiPlayConfigOptimizer {
             ),
             new BikePresetSpec(
                     MODEL_KOVE_ERYA,
-                    "凯越官方仪表（Erya Wi-Fi）",
-                    "525X / 500X / 450R / 321RR 等凯越官方尔雅仪表 · Erya TCP 11111/11113 JPEG 420",
-                    TRANSPORT_ERYA, false, false, "", 15,
+                    "凯越 App 投屏（实验）",
+                    "凯越全系尔雅仪表（525X / 500X / 450R / 321RR 等）· 扫码支持 Dash-AP / P2P / BLE+热点 · 自动识别 H.264 & JPEG 420/422 及老款 UDP",
+                    TRANSPORT_ERYA, false, false, "", 30,
                     640, 480,
-                    640, 480,
+                    800, 480,
                     0, 480,
                     1.000f,
                     true,
                     "KOVE", "Kove", "Kove-Erya",
-                    "尔雅仪表已连接！请在仪表端手动进入「导航投屏」界面查看画面。"
+                    "凯越 App 投屏通道已连接！请在仪表端手动进入「导航投屏」界面查看画面。"
             )
     };
 
@@ -406,6 +419,7 @@ public class DiPlayConfigOptimizer {
         return new BikePresetSpec[]{
                 findBuiltInPreset(MODEL_KOVE_450RR),
                 findBuiltInPreset(MODEL_KOVE_450RR_EASYCONN),
+                findBuiltInPreset(MODEL_KOVE_450RR_MANDAO2),
                 findBuiltInPreset(MODEL_GENERIC_EASYCONN),
                 findBuiltInPreset(MODEL_KOVE_450_RALLY),
                 findBuiltInPreset(MODEL_KOVE_800X),
@@ -586,24 +600,55 @@ public class DiPlayConfigOptimizer {
     }
 
     public static int getProjectionSourceMode(Context ctx) {
-        if (ctx == null) return SOURCE_MODE_CARPLAY;
+        if (ctx == null) return SOURCE_MODE_CARLIFE;
         int val = ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
-                .getInt(KEY_SOURCE_MODE, SOURCE_MODE_CARPLAY);
-        if (val == SOURCE_MODE_CARLIFE || val == SOURCE_MODE_MIRROR) {
-            return val;
-        }
-        return SOURCE_MODE_CARPLAY;
+                .getInt(KEY_SOURCE_MODE, SOURCE_MODE_CARLIFE);
+        return (val == SOURCE_MODE_MIRROR) ? SOURCE_MODE_MIRROR : SOURCE_MODE_CARLIFE;
     }
 
     public static void setProjectionSourceMode(Context ctx, int mode) {
         if (ctx == null) return;
-        int safe = (mode == SOURCE_MODE_CARLIFE || mode == SOURCE_MODE_MIRROR)
-                ? mode
-                : SOURCE_MODE_CARPLAY;
+        int safe = (mode == SOURCE_MODE_MIRROR) ? SOURCE_MODE_MIRROR : SOURCE_MODE_CARLIFE;
         ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
                 .edit()
                 .putInt(KEY_SOURCE_MODE, safe)
                 .apply();
+    }
+
+    public static int getMirrorRotationMode(Context ctx) {
+        if (ctx == null) return MIRROR_ROTATION_AUTO;
+        int val = ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
+                .getInt(KEY_MIRROR_ROTATION, MIRROR_ROTATION_AUTO);
+        return (val >= MIRROR_ROTATION_AUTO && val <= MIRROR_ROTATION_270) ? val : MIRROR_ROTATION_AUTO;
+    }
+
+    public static void setMirrorRotationMode(Context ctx, int mode) {
+        if (ctx == null) return;
+        int safe = (mode >= MIRROR_ROTATION_AUTO && mode <= MIRROR_ROTATION_270) ? mode : MIRROR_ROTATION_AUTO;
+        ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(KEY_MIRROR_ROTATION, safe)
+                .apply();
+    }
+
+    public static int getMirrorRotationDegrees(int mode) {
+        switch (mode) {
+            case MIRROR_ROTATION_90: return 90;
+            case MIRROR_ROTATION_180: return 180;
+            case MIRROR_ROTATION_270: return 270;
+            case MIRROR_ROTATION_AUTO:
+            default: return 0;
+        }
+    }
+
+    public static String getMirrorRotationLabel(int mode) {
+        switch (mode) {
+            case MIRROR_ROTATION_90: return "顺90°";
+            case MIRROR_ROTATION_180: return "翻转180°";
+            case MIRROR_ROTATION_270: return "逆90°";
+            case MIRROR_ROTATION_AUTO:
+            default: return "自动";
+        }
     }
 
     public static int[] getEffectiveCarLifeCanvasSize(Context ctx) {
@@ -613,6 +658,11 @@ public class DiPlayConfigOptimizer {
             return new int[]{p.canvasWidth, p.canvasHeight};
         }
         int modelId = getBikeModelPreset(ctx);
+        if (modelId == MODEL_KOVE_800X) {
+            // System CarLink (CarWith / Car+ / Jovi InCar) rejects/letterboxes non-16-aligned 600x1024 (< 720px wide)
+            // into half-screen landscape; standard 720x1280 portrait unlocks native full-screen portrait CarLife!
+            return new int[]{720, 1280};
+        }
         if (modelId != MODEL_KOVE_450RR) {
             BikePresetSpec spec = getPresetSpec(ctx, modelId);
             return new int[]{spec.baseWidth, spec.baseHeight};
@@ -637,171 +687,30 @@ public class DiPlayConfigOptimizer {
         ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE).edit().putInt(KEY_ICON_MODE, mode).apply();
     }
 
-    /** True when CarPlay audio & Siri stay on iPhone's Bluetooth headset instead of playing on Android phone. */
-    public static boolean isHeadsetAudioDefault(Context ctx) {
-        SharedPreferences localPrefs = ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE);
-        SharedPreferences prefs = ctx.getSharedPreferences(DIPLAY_PREFS, Context.MODE_PRIVATE);
-        if (!localPrefs.getBoolean(KEY_AUDIO_HEADSET_SEEDED, false)) {
-            return true;
-        }
-        return prefs.getBoolean(KEY_CAR_BLUETOOTH_AUDIO, true);
-    }
-
-    public static void setHeadsetAudioDefault(Context ctx, boolean enabled, boolean restartIfRunning) {
-        if (ctx == null) return;
-        ctx.getSharedPreferences(DIPLAY_PREFS, Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean(KEY_CAR_BLUETOOTH_AUDIO, enabled)
-                .commit();
-        ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean(KEY_AUDIO_HEADSET_SEEDED, true)
-                .apply();
-        if (restartIfRunning) {
-            try {
-                SiQiRelayBridge.restartIfRunning(ctx);
-            } catch (Exception e) {
-                Log.w(TAG, "Audio routing restart notice: " + e.getMessage());
-            }
-        }
-    }
-
     public static boolean applyOptimizedConfig() {
         return false;
     }
 
-    public static synchronized boolean applyOptimizedConfig(Context ctx, boolean forceRestartCarPlay) {
-        return applyOptimizedConfig(ctx, forceRestartCarPlay, forceRestartCarPlay);
+    public static synchronized boolean applyOptimizedConfig(Context ctx, boolean forceRestart) {
+        return applyOptimizedConfig(ctx, forceRestart, forceRestart);
     }
 
     public static synchronized boolean applyOptimizedConfig(
             Context ctx,
             boolean forceApplyPresets,
-            boolean forceRestartCarPlay
+            boolean forceRestart
     ) {
         if (ctx == null) return false;
-
-        SharedPreferences localPrefs = ctx.getSharedPreferences(LOCAL_PREF, Context.MODE_PRIVATE);
-        SharedPreferences prefs = ctx.getSharedPreferences(DIPLAY_PREFS, Context.MODE_PRIVATE);
-        boolean firstV5Seed = !localPrefs.getBoolean(KEY_DEFAULTS_SEEDED, false);
-
-        // Always keep virtual-screen offscreen streaming enabled
-        if (!SiQiRelayBridge.isVirtualScreenEnabled(ctx)) {
-            SiQiRelayBridge.setVirtualScreenEnabled(ctx, true);
-        }
-
         BikePresetSpec preset = getActivePresetSpec(ctx);
-        boolean customResEnabled = isCustomResolutionEnabled(ctx);
-        int iconMode = getIconSizeMode(ctx);
-
-        int scaleTenths;
-        int scalePercent;
-        int physicalMm;
-        if (customResEnabled) {
-            CustomDisplayProfile custom = loadCustomProfile(ctx);
-            scaleTenths = 10;
-            scalePercent = 100;
-            physicalMm = custom.widthPhysicalMM;
-        } else if (preset.id != MODEL_KOVE_450RR) {
-            scaleTenths = 10;
-            scalePercent = 100;
-            physicalMm = (preset.baseWidth < 800) ? 120 : 140;
-        } else {
-            switch (iconMode) {
-                case ICON_MODE_XL:
-                    scaleTenths = 4;
-                    scalePercent = 40;
-                    physicalMm = 100;
-                    break;
-                case ICON_MODE_STANDARD:
-                    scaleTenths = 6;
-                    scalePercent = 60;
-                    physicalMm = 200;
-                    break;
-                case ICON_MODE_LARGE:
-                default:
-                    scaleTenths = 5;
-                    scalePercent = 50;
-                    physicalMm = 100;
-                    break;
-            }
-        }
-
-        String presetSafeKey = "safe_area_" + preset.baseWidth + "x" + preset.baseHeight;
-        String presetSafeVal = "0,0," + preset.baseWidth + "," + preset.baseHeight;
-
-        SharedPreferences.Editor editor = prefs.edit();
-        boolean shouldWriteDisplayPresets = forceApplyPresets || firstV5Seed;
-        if (shouldWriteDisplayPresets) {
-            SiQiRelayBridge.setVirtualDisplayProfile(ctx, preset.baseWidth, preset.baseHeight, 0, preset.baseHeight);
-
-            editor.putInt("display_scale_tenths", scaleTenths);
-            editor.putInt("display_scale_percent", scalePercent);
-            editor.putInt("display_width_physical_mm", physicalMm);
-            editor.putInt("display_fps", Math.max(15, preset.targetFps));
-            editor.putBoolean("hevc_enabled", false);
-            editor.putBoolean("hevc_software_decoder_enabled", false);
-            editor.putBoolean("direct_video_output", true);
-            editor.putBoolean("main_display_disable_safe_area", preset.disableSafeAreaSquareCorners);
-            editor.putInt("black_corner_radius_dp", 0);
-            editor.putBoolean("safe_area_draw_outside", true);
-            editor.putString(presetSafeKey, presetSafeVal);
-
-            editor.putBoolean("wireless_enabled", true);
-            editor.putString("wireless_hotspot_mode", "WIFI_P2P");
-            editor.putString("mfi_target", "LOCAL");
-            editor.putBoolean("launcher_map_sharing", true);
-            editor.putBoolean("cluster_map_enabled", true);
-
-            editor.putString("oem_label", preset.oemLabel);
-            editor.putString("manufacturer", preset.manufacturer);
-            editor.putString("model", preset.modelName);
-        }
-
-        // Seed once on upgrade so iPhone audio + Siri route to iPhone Bluetooth headset rather than phone speakers
-        boolean seedHeadsetAudio = !localPrefs.getBoolean(KEY_AUDIO_HEADSET_SEEDED, false);
-        if (seedHeadsetAudio) {
-            editor.putBoolean(KEY_CAR_BLUETOOTH_AUDIO, true);
-        }
-
-        String curCarBrandBadge = prefs.getString("car_brand_badge", "");
-        if (curCarBrandBadge == null || curCarBrandBadge.trim().isEmpty() || "byd_orig".equals(curCarBrandBadge)) {
-            editor.putString("car_brand_badge", "default");
-        }
-        if (prefs.contains("car_brand")) {
-            editor.remove("car_brand");
-        }
-
-        boolean saved = editor.commit();
-        if (saved && (shouldWriteDisplayPresets || seedHeadsetAudio)) {
-            SharedPreferences.Editor localEd = localPrefs.edit();
-            if (shouldWriteDisplayPresets) {
-                localEd.putBoolean(KEY_DEFAULTS_SEEDED, true);
-            }
-            if (seedHeadsetAudio) {
-                localEd.putBoolean(KEY_AUDIO_HEADSET_SEEDED, true);
-            }
-            localEd.apply();
-        }
-        Log.i(TAG, "Applied display preset (saved=" + saved
-                + ", model=" + preset.title + " [" + preset.baseWidth + "x" + preset.baseHeight + "]"
-                + ", viewport=top:" + preset.viewportTop + ",h:" + preset.viewportHeight
-                + ", overscanX=" + preset.overscanX
-                + ", squareCorners=" + preset.disableSafeAreaSquareCorners
-                + ", scale=" + scalePercent + "%, mm=" + physicalMm + ")");
+        Log.i(TAG, "Applied display preset (model=" + preset.title
+                + " [" + preset.streamWidth + "x" + preset.streamHeight
+                + " canvas=" + preset.baseWidth + "x" + preset.baseHeight + "]"
+                + ", viewport=top:" + preset.viewportTop + ",h:" + preset.viewportHeight + ")");
 
         com.carplay.siqirelay.BridgeService svc = com.carplay.siqirelay.BridgeService.getInstance();
         if (svc != null) {
             svc.notifyBorderPresetUpdated();
         }
-
-        if (forceRestartCarPlay) {
-            try {
-                SiQiRelayBridge.restartIfRunning(ctx);
-            } catch (Exception e) {
-                Log.w(TAG, "Clean CarPlay restart notice: " + e.getMessage());
-            }
-        }
-        return saved;
+        return true;
     }
 }

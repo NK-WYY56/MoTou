@@ -25,7 +25,6 @@ import com.carplay.siqirelay.carplay.DiPlayConfigOptimizer;
 import com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.CustomDisplayProfile;
 import com.carplay.siqirelay.carplay.DiPlayConfigOptimizer.CustomTemplate;
 import com.carplay.siqirelay.ui.DiPlayStyle;
-import com.shilapi.xcertplay.SiQiRelayBridge;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -403,7 +402,6 @@ public class ResolutionTunerActivity extends Activity {
         DiPlayConfigOptimizer.setCustomResolutionEnabled(this, true);
         final DiPlayConfigOptimizer.BikePresetSpec activeSpec = DiPlayConfigOptimizer.getActivePresetSpec(this);
 
-        final boolean sessionRunning = SiQiRelayBridge.hasSession();
         btnSaveApply.setEnabled(false);
         tvStatus.setText("正在保存「" + profile.bikeName + "」（保留协议：" + activeSpec.title + "）...");
         tvStatus.setTextColor(palette.accent);
@@ -415,9 +413,7 @@ public class ResolutionTunerActivity extends Activity {
                 if (isFinishing() || isDestroyed()) return;
                 btnSaveApply.setEnabled(true);
                 if (ok) {
-                    tvStatus.setText(sessionRunning
-                            ? "已保存「" + profile.bikeName + "」并保留协议「" + activeSpec.title + "」，正在重连生效。"
-                            : "已保存「" + profile.bikeName + "」并保留协议「" + activeSpec.title + "」，连接仪表后立即生效。");
+                    tvStatus.setText("已保存「" + profile.bikeName + "」并保留协议「" + activeSpec.title + "」，立即生效。");
                     tvStatus.setTextColor(palette.success);
                     Toast.makeText(this, "已应用自定义分辨率 " + profile.streamWidth + "×" + profile.streamHeight
                             + "（" + activeSpec.title + "）", Toast.LENGTH_SHORT).show();

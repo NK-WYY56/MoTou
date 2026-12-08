@@ -133,25 +133,37 @@ final class SiqiCardView: UIView {
 }
 
 /// Pill status badge matching Android DiPlayStyle.styleChip.
+/// Fixes dynamic text width updates (e.g. "已就绪" -> "连接中" -> "等待 Wi-Fi") so the capsule
+/// always hugs its label tightly without stretching or clipping.
 final class SiqiChipView: UIControl {
     private let label = UILabel()
     private var tint: UIColor = SiqiStyle.textSecondary
+    private let hPad: CGFloat = 10
+    private let vPad: CGFloat = 5
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         layer.borderWidth = 1
         label.font = .systemFont(ofSize: 11, weight: .bold)
         label.numberOfLines = 1
+        label.textAlignment = .center
+        label.lineBreakMode = .byClipping
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentHuggingPriority(.required, for: .vertical)
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.required, for: .vertical)
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
         NSLayoutConstraint.activate([
-            label.topAnchor.constraint(equalTo: topAnchor, constant: 5),
-            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -5),
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10)
+            label.topAnchor.constraint(equalTo: topAnchor, constant: vPad),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -vPad),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: hPad),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -hPad)
         ])
         setContentHuggingPriority(.required, for: .horizontal)
+        setContentHuggingPriority(.required, for: .vertical)
         setContentCompressionResistancePriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .vertical)
 
         if #available(iOS 17.0, *) {
             registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
@@ -161,6 +173,17 @@ final class SiqiChipView: UIControl {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override var intrinsicContentSize: CGSize {
+        let textSize = label.intrinsicContentSize
+        guard textSize.width > 0, textSize.height > 0 else {
+            return CGSize(width: hPad * 2, height: 24)
+        }
+        return CGSize(
+            width: ceil(textSize.width) + hPad * 2,
+            height: max(24, ceil(textSize.height) + vPad * 2)
+        )
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -173,9 +196,16 @@ final class SiqiChipView: UIControl {
     }
 
     func apply(text: String, color: UIColor) {
+        let changed = (label.text != text)
         label.text = text
         tint = color
         refreshColors()
+        if changed {
+            label.invalidateIntrinsicContentSize()
+            invalidateIntrinsicContentSize()
+            setNeedsLayout()
+            superview?.setNeedsLayout()
+        }
     }
 
     private func refreshColors() {

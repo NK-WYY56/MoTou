@@ -305,41 +305,48 @@ public class KoveClusterServer {
 
     private void handleControlClient(Socket client) {
         Thread keepalive = null;
+        final Object writeLock = new Object();
         try (OutputStream out = client.getOutputStream();
              InputStream in = client.getInputStream()) {
 
-            // 1. TUC Query
-            String getTuc = "{\"msg_id\":27,\"func\":\"TUC\",\"act\":\"GET\"}";
-            out.write(KoveProtocol.wrapFrame(getTuc.getBytes(StandardCharsets.UTF_8)));
-
-            // 2. Device Type = Android
-            out.write(KoveProtocol.makeDeviceTypePacket());
-
-            // 3. Link Info
-            out.write(KoveProtocol.makeLinkInfoPacket("CarPlay-Bridge"));
-
-            // 4. Request Firmware Version
-            out.write(KoveProtocol.makeFirmwareRequestPacket());
-
-            // 5. Navigation Start JSON
+            // Full ThinkerRide 17818 opening handshake (synced with iOS SiqiKoveServer & ThinkerRideConnection):
+            // 1. TUC Query + Device Type + Link Info + Firmware Version + 01 0E / 01 11 + INSIDENAVI query 2 & 1 + Navi Start
+            byte[] tucFrame = KoveProtocol.wrapFrame("{\"msg_id\":27,\"func\":\"TUC\",\"act\":\"GET\"}".getBytes(StandardCharsets.UTF_8));
+            byte[] insideNavi2 = KoveProtocol.wrapFrame("{\"msg_id\":27,\"func\":\"INSIDENAVI\",\"query\":2}".getBytes(StandardCharsets.UTF_8));
+            byte[] insideNavi1 = KoveProtocol.wrapFrame("{\"msg_id\":27,\"func\":\"INSIDENAVI\",\"query\":1}".getBytes(StandardCharsets.UTF_8));
+            byte[] cmd010E = new byte[]{0x01, 0x0E, 0x00, 0x00, 0x00, 0x00};
+            byte[] cmd0111 = new byte[]{0x01, 0x11, 0x00, 0x00, 0x00, 0x00};
             byte[] naviStartFrame = KoveProtocol.makeNaviStartPacket();
-            out.write(naviStartFrame);
-            out.flush();
+
+            synchronized (writeLock) {
+                out.write(tucFrame);
+                out.write(KoveProtocol.makeDeviceTypePacket());
+                out.write(KoveProtocol.makeLinkInfoPacket("MoTou"));
+                out.write(KoveProtocol.makeFirmwareRequestPacket());
+                out.write(cmd010E);
+                out.write(cmd0111);
+                out.write(insideNavi2);
+                out.write(insideNavi1);
+                out.write(naviStartFrame);
+                out.flush();
+            }
 
             // Heartbeat thread on 17818 (every 2s with navi start reaffirmation)
             keepalive = new Thread(() -> {
                 byte[] hb = KoveProtocol.makeKeepalivePacket();
-                byte[] naviData = KoveProtocol.makeNaviInfoPacket(1, "Apple CarPlay", 1000, 10000);
+                byte[] naviData = KoveProtocol.makeNaviInfoPacket(1, "MoTou", 1000, 10000);
                 int count = 0;
                 try {
                     while (isRunning && currentControlClient == client && !client.isClosed()) {
-                        out.write(hb);
-                        out.write(naviData);
-                        count++;
-                        if (count % 2 == 0) {
-                            out.write(naviStartFrame);
+                        synchronized (writeLock) {
+                            out.write(hb);
+                            out.write(naviData);
+                            count++;
+                            if (count % 2 == 0) {
+                                out.write(naviStartFrame);
+                            }
+                            out.flush();
                         }
-                        out.flush();
                         Thread.sleep(2000);
                     }
                 } catch (Exception e) {

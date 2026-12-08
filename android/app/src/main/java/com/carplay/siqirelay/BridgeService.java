@@ -21,27 +21,24 @@ import android.os.PowerManager;
 import android.util.Log;
 
 import com.carplay.siqirelay.carlife.CarLifeLocalReceiver;
-import com.carplay.siqirelay.carplay.AutoConnectManager;
-import com.carplay.siqirelay.carplay.CarPlayDongleManager;
 import com.carplay.siqirelay.carplay.CarPlayVirtualPipeline;
-import com.carplay.siqirelay.carplay.DiPlayBridge;
 import com.carplay.siqirelay.carplay.DiPlayConfigOptimizer;
 import com.carplay.siqirelay.carplay.PhoneScreenMirrorStreamer;
-import com.carplay.siqirelay.carplay.ScreenStreamer;
 import com.carplay.siqirelay.carplay.VirtualDisplayStreamer;
 import com.carplay.siqirelay.diag.MoTouDiagnosticLogger;
-import com.carplay.siqirelay.input.HandlebarKeyBridge;
 import com.carplay.siqirelay.kove.KoveBleScanner;
 import com.carplay.siqirelay.kove.KoveClusterServer;
+import com.carplay.siqirelay.kove.KoveEasyConnProvisioner;
 import com.carplay.siqirelay.kove.KoveEasyConnServer;
+import com.carplay.siqirelay.kove.KoveEryaClient;
+import com.carplay.siqirelay.kove.KoveEryaProtocol;
+import com.carplay.siqirelay.kove.KoveEryaProvisioner;
 import com.carplay.siqirelay.kove.KoveJpegClusterClient;
-import com.shilapi.xcertplay.SiQiRelayBridge;
 
 /**
- * 24/7 Core Gateway Foreground Service.
- * Manages KoveClusterServer, Scheme A VirtualDisplayStreamer (hardware AVC offscreen pipeline)
- * with ScreenStreamer fallback, WiFi low-latency lock, CarPlayDongleManager,
- * and HandlebarKeyBridge.
+ * Streamlined Core Motorcycle Projection Foreground Service.
+ * Manages all cluster transports (ThinkerRide, EasyConn/PXC, Kove Erya H.264+JPEG, Yunmo 625X)
+ * and pure-Android video sources (Local CarLife & Phone Screen Mirroring).
  */
 public class BridgeService extends Service {
     private static final String TAG = "BridgeService";
@@ -64,13 +61,13 @@ public class BridgeService extends Service {
     private KoveClusterServer clusterServer;
     private KoveJpegClusterClient jpegClusterClient;
     private KoveEasyConnServer easyConnServer;
+    private KoveEasyConnProvisioner easyConnProvisioner;
+    private KoveEryaClient eryaClient;
+    private KoveEryaProvisioner eryaProvisioner;
     private KoveBleScanner bleScanner;
-    private CarPlayDongleManager dongleManager;
     private CarLifeLocalReceiver carLifeReceiver;
-    private DiPlayBridge diPlayBridge;
     private VirtualDisplayStreamer virtualDisplayStreamer;
     private PhoneScreenMirrorStreamer phoneMirrorStreamer;
-    private ScreenStreamer screenStreamer;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
     private ConnectivityManager connectivityManager;
@@ -93,8 +90,29 @@ public class BridgeService extends Service {
         return easyConnServer;
     }
 
-    public CarPlayDongleManager getDongleManager() {
-        return dongleManager;
+    public KoveEasyConnProvisioner getEasyConnProvisioner() {
+        return easyConnProvisioner;
+    }
+
+    public KoveEryaClient getEryaClient() {
+        return eryaClient;
+    }
+
+    public KoveEryaProvisioner getEryaProvisioner() {
+        return eryaProvisioner;
+    }
+
+    public void triggerEasyConnBleWake() {
+        if (easyConnProvisioner != null) {
+            easyConnProvisioner.startOrTriggerWake();
+        }
+    }
+
+    public void startEryaProvisioning(KoveEryaProtocol.QrConfig cfg, boolean allowAutoBleScan) {
+        if (eryaProvisioner != null) {
+            if (bleScanner != null) bleScanner.pauseScan();
+            eryaProvisioner.startProvisioning(cfg, allowAutoBleScan);
+        }
     }
 
     public CarLifeLocalReceiver getCarLifeReceiver() {
@@ -111,25 +129,11 @@ public class BridgeService extends Service {
             stopPhoneMirror();
         }
         if (mode == DiPlayConfigOptimizer.SOURCE_MODE_MIRROR) {
-            if (SiQiRelayBridge.hasSession()) {
-                SiQiRelayBridge.stopCarPlaySession(this, null);
-            }
-            if (carLifeReceiver != null) {
-                carLifeReceiver.stop();
-            }
-        } else if (mode == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
-            if (SiQiRelayBridge.hasSession()) {
-                SiQiRelayBridge.stopCarPlaySession(this, null);
-            }
-            boolean clusterActive = (clusterServer != null && clusterServer.isAnyClusterActive())
-                    || (jpegClusterClient != null && jpegClusterClient.isConnected())
-                    || (easyConnServer != null && easyConnServer.isConnected());
-            if (clusterActive && carLifeReceiver != null) {
-                carLifeReceiver.start();
-            }
+            if (carLifeReceiver != null) carLifeReceiver.stop();
         } else {
-            if (carLifeReceiver != null) {
-                carLifeReceiver.stop();
+            boolean clusterActive = isAnyClusterConnected();
+            if (clusterActive && carLifeReceiver != null && !carLifeReceiver.isRunning()) {
+                carLifeReceiver.start();
             }
         }
         if (virtualDisplayStreamer != null) {
@@ -137,18 +141,18 @@ public class BridgeService extends Service {
         }
     }
 
+    public boolean isAnyClusterConnected() {
+        return (clusterServer != null && clusterServer.isAnyClusterActive())
+                || (jpegClusterClient != null && jpegClusterClient.isConnected())
+                || (easyConnServer != null && easyConnServer.isConnected())
+                || (eryaClient != null && eryaClient.isConnected());
+    }
+
     public synchronized void startPhoneMirror(int resultCode, Intent data) {
         if (phoneMirrorStreamer == null) return;
         DiPlayConfigOptimizer.setProjectionSourceMode(this, DiPlayConfigOptimizer.SOURCE_MODE_MIRROR);
-        if (SiQiRelayBridge.hasSession()) {
-            SiQiRelayBridge.stopCarPlaySession(this, null);
-        }
-        if (carLifeReceiver != null) {
-            carLifeReceiver.stop();
-        }
-        if (virtualDisplayStreamer != null) {
-            virtualDisplayStreamer.stop();
-        }
+        if (carLifeReceiver != null) carLifeReceiver.stop();
+        if (virtualDisplayStreamer != null) virtualDisplayStreamer.stop();
         startForegroundForMediaProjection();
         phoneMirrorStreamer.start(resultCode, data);
         if (clusterServer != null && phoneMirrorStreamer.isMirroring()) {
@@ -159,59 +163,30 @@ public class BridgeService extends Service {
 
     public synchronized void stopPhoneMirror() {
         boolean wasMirroring = phoneMirrorStreamer != null && phoneMirrorStreamer.isMirroring();
-        if (phoneMirrorStreamer != null) {
-            phoneMirrorStreamer.stop();
-        }
+        if (phoneMirrorStreamer != null) phoneMirrorStreamer.stop();
         if (wasMirroring) {
             startForegroundSafely();
-            if (virtualDisplayStreamer != null) {
-                virtualDisplayStreamer.start();
-            }
+            if (virtualDisplayStreamer != null) virtualDisplayStreamer.start();
             updateNotification("摩投 服务运行中");
         }
     }
 
     public synchronized void startCarLifeReceiver() {
-        if (carLifeReceiver != null) {
-            carLifeReceiver.start();
-        }
-        if (virtualDisplayStreamer != null) {
-            virtualDisplayStreamer.notifySourceModeChanged();
-        }
+        if (carLifeReceiver != null) carLifeReceiver.start();
+        if (virtualDisplayStreamer != null) virtualDisplayStreamer.notifySourceModeChanged();
     }
 
     public synchronized void stopCarLifeReceiver() {
-        if (carLifeReceiver != null) {
-            carLifeReceiver.stop();
-        }
-        if (virtualDisplayStreamer != null) {
-            virtualDisplayStreamer.notifySourceModeChanged();
-        }
+        if (carLifeReceiver != null) carLifeReceiver.stop();
+        if (virtualDisplayStreamer != null) virtualDisplayStreamer.notifySourceModeChanged();
     }
 
     public CarPlayVirtualPipeline getVirtualPipeline() {
         return virtualDisplayStreamer != null ? virtualDisplayStreamer.getPipeline() : null;
     }
 
-    public DiPlayBridge getDiPlayBridge() {
-        return diPlayBridge;
-    }
-
     public VirtualDisplayStreamer getVirtualDisplayStreamer() {
         return virtualDisplayStreamer;
-    }
-
-    public synchronized void setVirtualScreenMode(boolean enabled) {
-        SiQiRelayBridge.setVirtualScreenEnabled(this, enabled);
-        if (enabled) {
-            if (screenStreamer != null) screenStreamer.stop();
-            if (virtualDisplayStreamer != null) virtualDisplayStreamer.start();
-            updateNotification("摩投 服务运行中");
-        } else {
-            if (virtualDisplayStreamer != null) virtualDisplayStreamer.stop();
-            if (screenStreamer != null) screenStreamer.start();
-            updateNotification("摩投 服务运行中");
-        }
     }
 
     public void notifyBorderPresetUpdated() {
@@ -229,31 +204,90 @@ public class BridgeService extends Service {
                 + " (transport=" + preset.transport
                 + ", customRes=" + DiPlayConfigOptimizer.isCustomResolutionEnabled(this)
                 + ", stream=" + preset.streamWidth + "x" + preset.streamHeight + ")");
+
         if (clusterServer != null) {
             clusterServer.setVideoOutputSize(preset.streamWidth, preset.streamHeight);
         }
-        boolean wantJpeg = preset.transport == DiPlayConfigOptimizer.TRANSPORT_YUNMO
-                || preset.transport == DiPlayConfigOptimizer.TRANSPORT_ERYA;
+
+        boolean wantYunmo = preset.transport == DiPlayConfigOptimizer.TRANSPORT_YUNMO;
+        boolean wantErya = preset.transport == DiPlayConfigOptimizer.TRANSPORT_ERYA;
         boolean wantEasyConn = preset.transport == DiPlayConfigOptimizer.TRANSPORT_EASYCONN;
+        boolean wantThinker = preset.transport == DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE;
+
         if (jpegClusterClient != null) {
-            if (wantJpeg) {
-                jpegClusterClient.start(preset);
+            if (wantYunmo) jpegClusterClient.start(preset);
+            else jpegClusterClient.stop();
+        }
+        if (eryaClient != null) {
+            if (wantErya) {
+                int vPort = DiPlayConfigOptimizer.getEryaVideoPort(this);
+                int cPort = DiPlayConfigOptimizer.getEryaControlPort(this);
+                String savedIp = DiPlayConfigOptimizer.getKoveTargetIp(this);
+                KoveEryaProtocol.QrConfig savedQr = eryaProvisioner != null ? eryaProvisioner.getSavedQrConfig() : null;
+                if (savedQr != null) {
+                    vPort = savedQr.videoPort;
+                    cPort = savedQr.controlPort;
+                    if (savedIp.isEmpty() && !savedQr.ip.isEmpty()) savedIp = savedQr.ip;
+                }
+                eryaClient.configureEndpoint(savedIp, vPort, cPort, true, true);
+                eryaClient.start(preset);
             } else {
-                jpegClusterClient.stop();
+                eryaClient.stop();
+            }
+        }
+        if (eryaProvisioner != null) {
+            if (wantErya) {
+                if (bleScanner != null) bleScanner.pauseScan();
+                KoveEryaProtocol.QrConfig savedQr = eryaProvisioner.getSavedQrConfig();
+                boolean autoBle = (preset.id == DiPlayConfigOptimizer.MODEL_KOVE_450RR_MANDAO2);
+                if (savedQr != null || autoBle) {
+                    eryaProvisioner.startProvisioning(savedQr, autoBle);
+                }
+            } else {
+                eryaProvisioner.stop();
             }
         }
         if (easyConnServer != null) {
+            if (wantEasyConn) easyConnServer.start();
+            else easyConnServer.stop();
+        }
+        if (easyConnProvisioner != null) {
             if (wantEasyConn) {
-                easyConnServer.start();
+                if (bleScanner != null) bleScanner.pauseScan();
+                easyConnProvisioner.startOrTriggerWake();
             } else {
-                easyConnServer.stop();
+                easyConnProvisioner.stop();
             }
+        }
+        if (bleScanner != null) {
+            if (wantThinker) bleScanner.resumeScan();
+            else bleScanner.pauseScan();
         }
     }
 
     public void startBleIfPermitted() {
-        if (bleScanner != null) {
+        DiPlayConfigOptimizer.BikePresetSpec preset = DiPlayConfigOptimizer.getActivePresetSpec(this);
+        if (preset.transport == DiPlayConfigOptimizer.TRANSPORT_EASYCONN) {
+            if (easyConnProvisioner != null) easyConnProvisioner.startOrTriggerWake();
+        } else if (preset.transport == DiPlayConfigOptimizer.TRANSPORT_ERYA) {
+            if (eryaProvisioner != null) {
+                KoveEryaProtocol.QrConfig savedQr = eryaProvisioner.getSavedQrConfig();
+                boolean autoBle = (preset.id == DiPlayConfigOptimizer.MODEL_KOVE_450RR_MANDAO2);
+                if (savedQr != null || autoBle) {
+                    eryaProvisioner.startProvisioning(savedQr, autoBle);
+                }
+            }
+        } else if (bleScanner != null) {
             bleScanner.start();
+        }
+    }
+
+    private void onAnyClusterConnectedAutoStartCarLife() {
+        if (bleScanner != null) bleScanner.pauseScan();
+        int srcMode = DiPlayConfigOptimizer.getProjectionSourceMode(this);
+        if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE
+                && carLifeReceiver != null && !carLifeReceiver.isRunning()) {
+            carLifeReceiver.start();
         }
     }
 
@@ -265,9 +299,7 @@ public class BridgeService extends Service {
     private void updateNotification(String text) {
         try {
             NotificationManager nm = getSystemService(NotificationManager.class);
-            if (nm != null) {
-                nm.notify(NOTIF_ID, buildNotification(text));
-            }
+            if (nm != null) nm.notify(NOTIF_ID, buildNotification(text));
         } catch (Exception ignored) {}
     }
 
@@ -282,189 +314,152 @@ public class BridgeService extends Service {
         try {
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
             if (pm != null) {
-                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CarPlaySiQiBridge:StreamingLock");
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MoTouBridge:StreamingLock");
                 wakeLock.setReferenceCounted(false);
                 wakeLock.acquire(24 * 60 * 60 * 1000L);
             }
         } catch (Exception ignored) {}
 
-        // Acquire Low-Latency Wi-Fi Lock so MIUI/HyperOS does not drop Wi-Fi into DTIM power-save sleep
         try {
             WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
             if (wm != null) {
                 int mode = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
                         ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
                         : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
-                wifiLock = wm.createWifiLock(mode, "CarPlaySiQiBridge:WifiLowLatencyLock");
+                wifiLock = wm.createWifiLock(mode, "MoTouBridge:WifiLowLatencyLock");
                 wifiLock.setReferenceCounted(false);
                 wifiLock.acquire();
-                Log.i(TAG, "Acquired WifiLock (mode=" + mode + ") to eliminate wireless sleep jitter");
             }
         } catch (Exception e) {
             Log.w(TAG, "WifiLock notice: " + e.getMessage());
         }
 
-        // 1. Start Kove Cluster Socket Servers (17818, 15457, 15456)
+        // 1. ThinkerRide cluster server (17818, 15457, 15456)
         clusterServer = new KoveClusterServer();
         clusterServer.start();
-
-        AutoConnectManager autoConnect = AutoConnectManager.getInstance(this);
-        autoConnect.setClusterServer(clusterServer);
-
         clusterServer.addListener(new KoveClusterServer.ClusterStateListener() {
             @Override
             public void onClusterConnected(String clientIp) {
                 MoTouDiagnosticLogger.log("CLUSTER", "思骑仪表 17818 控制通道已连接 (" + clientIp + ")");
-                if (bleScanner != null) bleScanner.pauseScan();
-                int srcMode = DiPlayConfigOptimizer.getProjectionSourceMode(BridgeService.this);
-                if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
-                    if (carLifeReceiver != null && !carLifeReceiver.isRunning()) {
-                        carLifeReceiver.start();
-                    }
-                } else if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARPLAY) {
-                    autoConnect.onClusterConnected(clientIp);
-                }
+                onAnyClusterConnectedAutoStartCarLife();
             }
 
             @Override
             public void onClusterDisconnected() {
                 MoTouDiagnosticLogger.log("CLUSTER", "思骑仪表 17818 控制通道已断开");
-                if (bleScanner != null && clusterServer != null && !clusterServer.isAnyClusterActive()) {
+                if (bleScanner != null && !clusterServer.isAnyClusterActive()
+                        && DiPlayConfigOptimizer.getActivePresetSpec(BridgeService.this).transport == DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE) {
                     bleScanner.resumeScan();
                 }
-                autoConnect.onClusterDisconnected();
             }
 
             @Override
             public void onVideoStreamActive() {
                 MoTouDiagnosticLogger.log("CLUSTER", "思骑仪表 15456 视频通道已激活");
-                if (bleScanner != null) bleScanner.pauseScan();
-                int srcMode = DiPlayConfigOptimizer.getProjectionSourceMode(BridgeService.this);
-                if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
-                    if (carLifeReceiver != null && !carLifeReceiver.isRunning()) {
-                        carLifeReceiver.start();
-                    }
-                } else if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARPLAY) {
-                    autoConnect.onClusterConnected(null);
-                }
+                onAnyClusterConnectedAutoStartCarLife();
             }
 
             @Override
             public void onVideoStreamClosed() {
-                if (bleScanner != null && clusterServer != null && !clusterServer.isAnyClusterActive()) {
+                if (bleScanner != null && !clusterServer.isAnyClusterActive()
+                        && DiPlayConfigOptimizer.getActivePresetSpec(BridgeService.this).transport == DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE) {
                     bleScanner.resumeScan();
                 }
-                autoConnect.onClusterDisconnected();
             }
 
             @Override
             public void onFrameStreamed(long frameCount, long bytesStreamed) {}
         });
 
-        // Auto-apply DiPlay safe area, large-icon DPI, and low-latency H.264 settings once, then probe auto-connect
-        new Thread(() -> {
-            DiPlayConfigOptimizer.applyOptimizedConfig(BridgeService.this, false);
-            autoConnect.onWifiNetworkAvailable();
-        }, "DiPlayOptimizer").start();
+        registerWifiNetworkCallback();
 
-        // Monitor Wi-Fi transitions so attaching to remembered cluster Wi-Fi triggers headless CarPlay
-        registerWifiAutoConnectCallback(autoConnect);
-
-        // 2. Start Kove BLE Scanner for auto-reconnect
+        // 2. ThinkerRide BLE scanner
         bleScanner = new KoveBleScanner(this);
-        bleScanner.setListener(new KoveBleScanner.BleListener() {
-            @Override
-            public void onClusterBleConnected(String name, String mac) {
-                autoConnect.onClusterBleConnected(name, mac);
-            }
-
-            @Override
-            public void onClusterBleDisconnected() {}
-        });
         bleScanner.start();
 
-        // 3. Start CarPlay USB Dongle Host Manager (optional Route A compatibility) & local CarLife receiver
-        dongleManager = new CarPlayDongleManager(this, clusterServer);
-        dongleManager.start();
+        // 3. Local Android CarLife receiver
         carLifeReceiver = new CarLifeLocalReceiver(this);
 
-        // 4. Hook Handlebar Key Bridge to Dongle & local CarLife
-        HandlebarKeyBridge.getInstance().setDongleManager(dongleManager);
-        HandlebarKeyBridge.getInstance().setCarLifeReceiver(carLifeReceiver);
-
-        // 5. Lightweight DiPlay launcher helper (do not poll unused MapEmbedService every 3s)
+        // 4. Yunmo 625X JPEG client, EasyConn PXC server+BLE, Kove Erya dual-mode client+BLE/GO/AP
         try {
-            diPlayBridge = new DiPlayBridge(this, clusterServer, null);
-        } catch (Exception e) {
-            Log.w(TAG, "DiPlay bridge init notice: " + e.getMessage());
-        }
-
-        // 6. Start VirtualDisplay Offscreen AVC Pipeline (always enabled by default)
-        try {
-            SiQiRelayBridge.setVirtualScreenEnabled(this, true);
             jpegClusterClient = new KoveJpegClusterClient(this);
             jpegClusterClient.addListener(new KoveJpegClusterClient.Listener() {
                 @Override
                 public void onJpegClusterConnected(int width, int height, int fps, String label) {
-                    if (bleScanner != null) bleScanner.pauseScan();
-                    int srcMode = DiPlayConfigOptimizer.getProjectionSourceMode(BridgeService.this);
-                    if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
-                        if (carLifeReceiver != null && !carLifeReceiver.isRunning()) {
-                            carLifeReceiver.start();
-                        }
-                    } else if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARPLAY) {
-                        autoConnect.onClusterConnected(DiPlayConfigOptimizer.getKoveTargetIp(BridgeService.this));
-                    }
+                    onAnyClusterConnectedAutoStartCarLife();
                 }
 
                 @Override
-                public void onJpegClusterDisconnected(String reason) {
-                    if (clusterServer == null || !clusterServer.isAnyClusterActive()) {
-                        autoConnect.onClusterDisconnected();
-                    }
-                }
+                public void onJpegClusterDisconnected(String reason) {}
 
                 @Override
                 public void onJpegStatusChanged(String status) {}
             });
+
             easyConnServer = new KoveEasyConnServer(this);
+            easyConnProvisioner = new KoveEasyConnProvisioner(this);
+            easyConnProvisioner.addListener(new KoveEasyConnProvisioner.Listener() {
+                @Override public void onStatusChanged(String status) {}
+                @Override public void onDashIpDiscovered(String ip) {
+                    if (easyConnServer != null) easyConnServer.hintDashIp(ip);
+                }
+                @Override public void onDashWifiCredentials(String ssid, String password, boolean isP2p) {
+                    MoTouDiagnosticLogger.log("EC-BLE", "已保存亿联热点凭据: " + ssid + " (p2p=" + isP2p + ")");
+                }
+            });
             easyConnServer.addListener(new KoveEasyConnServer.Listener() {
                 @Override
                 public void onEasyConnConnected(int width, int height, int fps, String label) {
                     MoTouDiagnosticLogger.log("EASYCONN", "亿联仪表已连接: " + label + " " + width + "x" + height + "@" + fps + "fps");
-                    if (bleScanner != null) bleScanner.pauseScan();
-                    int srcMode = DiPlayConfigOptimizer.getProjectionSourceMode(BridgeService.this);
-                    if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARLIFE) {
-                        if (carLifeReceiver != null && !carLifeReceiver.isRunning()) {
-                            carLifeReceiver.start();
-                        }
-                    } else if (srcMode == DiPlayConfigOptimizer.SOURCE_MODE_CARPLAY) {
-                        autoConnect.onClusterConnected(DiPlayConfigOptimizer.getKoveTargetIp(BridgeService.this));
-                    }
+                    onAnyClusterConnectedAutoStartCarLife();
                 }
-
-                @Override
-                public void onEasyConnDisconnected(String reason) {
+                @Override public void onEasyConnDisconnected(String reason) {
                     MoTouDiagnosticLogger.log("EASYCONN", "亿联仪表已断开: " + reason);
-                    if (clusterServer == null || !clusterServer.isAnyClusterActive()) {
-                        autoConnect.onClusterDisconnected();
-                    }
                 }
-
-                @Override
-                public void onEasyConnNeedKeyframe() {}
-
-                @Override
-                public void onEasyConnStatus(String status) {
+                @Override public void onEasyConnNeedKeyframe() {}
+                @Override public void onEasyConnStatus(String status) {
                     MoTouDiagnosticLogger.log("EASYCONN", status);
                 }
             });
+
+            eryaClient = new KoveEryaClient(this);
+            eryaProvisioner = new KoveEryaProvisioner(this);
+            eryaProvisioner.addListener(new KoveEryaProvisioner.Listener() {
+                @Override public void onStatusChanged(String status) {}
+                @Override
+                public void onEndpointReady(String dashIp, int videoPort, int controlPort, boolean useTcpControl, boolean useTcpVideo) {
+                    MoTouDiagnosticLogger.log("ERYA", "建链就绪 -> " + dashIp + ":" + videoPort + "/" + controlPort
+                            + " (tcpCtrl=" + useTcpControl + ", tcpVid=" + useTcpVideo + ")");
+                    if (eryaClient != null) {
+                        eryaClient.configureEndpoint(dashIp, videoPort, controlPort, useTcpControl, useTcpVideo);
+                        if (!eryaClient.isRunning()) {
+                            eryaClient.start(DiPlayConfigOptimizer.getActivePresetSpec(BridgeService.this));
+                        }
+                    }
+                }
+            });
+            eryaClient.addListener(new KoveEryaClient.Listener() {
+                @Override
+                public void onEryaConnected(int width, int height, int fps, int bitrateBps, boolean isH264, boolean preferVbr, String label) {
+                    MoTouDiagnosticLogger.log("ERYA", "尔雅仪表已连接: " + label + " " + width + "x" + height + "@" + fps + "fps h264=" + isH264);
+                    onAnyClusterConnectedAutoStartCarLife();
+                }
+                @Override public void onEryaDisconnected(String reason) {
+                    MoTouDiagnosticLogger.log("ERYA", "尔雅仪表已断开: " + reason);
+                }
+                @Override public void onEryaStatusChanged(String status) {}
+                @Override public void onEryaNeedKeyframe() {}
+            });
+
             virtualDisplayStreamer = new VirtualDisplayStreamer(this, clusterServer);
             virtualDisplayStreamer.setCarLifeReceiver(carLifeReceiver);
             virtualDisplayStreamer.setJpegClusterClient(jpegClusterClient);
             virtualDisplayStreamer.setEasyConnServer(easyConnServer);
-            phoneMirrorStreamer = new PhoneScreenMirrorStreamer(this, clusterServer, jpegClusterClient, easyConnServer);
-            screenStreamer = new ScreenStreamer(this, clusterServer);
+            virtualDisplayStreamer.setEryaClient(eryaClient);
+
+            phoneMirrorStreamer = new PhoneScreenMirrorStreamer(
+                    this, clusterServer, jpegClusterClient, easyConnServer, eryaClient);
+
             virtualDisplayStreamer.start();
             refreshActiveTransport();
             updateNotification("摩投 服务运行中");
@@ -472,7 +467,7 @@ public class BridgeService extends Service {
             Log.w(TAG, "Video streamer init notice: " + e.getMessage());
         }
 
-        Log.i(TAG, ">>> CarPlay SiQi Bridge Service fully operational.");
+        Log.i(TAG, ">>> MoTou BridgeService operational.");
     }
 
     private void startForegroundForMediaProjection() {
@@ -494,14 +489,9 @@ public class BridgeService extends Service {
     private void startForegroundSafely() {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-                            | ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
-                    startForeground(NOTIF_ID, buildNotification("摩投 服务运行中"), type);
-                } else {
-                    startForeground(NOTIF_ID, buildNotification("摩投 服务运行中"),
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE | ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-                }
+                int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                        | ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
+                startForeground(NOTIF_ID, buildNotification("摩投 服务运行中"), type);
             } else {
                 startForeground(NOTIF_ID, buildNotification("摩投 服务运行中"));
             }
@@ -523,10 +513,8 @@ public class BridgeService extends Service {
         Intent intent = new Intent(this, MainActivity.class);
         PendingIntent pi = PendingIntent.getActivity(this, 0, intent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-
-        Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ?
-                new Notification.Builder(this, CHANNEL_ID) : new Notification.Builder(this);
-
+        Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(this, CHANNEL_ID) : new Notification.Builder(this);
         return b.setContentTitle("摩投")
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
@@ -535,7 +523,7 @@ public class BridgeService extends Service {
                 .build();
     }
 
-    private void registerWifiAutoConnectCallback(AutoConnectManager autoConnect) {
+    private void registerWifiNetworkCallback() {
         try {
             connectivityManager = getSystemService(ConnectivityManager.class);
             if (connectivityManager == null) return;
@@ -548,22 +536,20 @@ public class BridgeService extends Service {
             wifiNetworkCallback = new ConnectivityManager.NetworkCallback(flags) {
                 @Override
                 public void onAvailable(Network network) {
-                    autoConnect.onWifiNetworkAvailable();
-                }
-
-                @Override
-                public void onCapabilitiesChanged(Network network, NetworkCapabilities networkCapabilities) {
-                    autoConnect.onWifiNetworkAvailable();
+                    if (easyConnServer != null && easyConnServer.isRunning()) {
+                        easyConnServer.notifyNetworkChanged();
+                    }
+                    if (bleScanner != null && clusterServer != null && !clusterServer.isAnyClusterActive()
+                            && DiPlayConfigOptimizer.getActivePresetSpec(BridgeService.this).transport == DiPlayConfigOptimizer.TRANSPORT_THINKERRIDE) {
+                        bleScanner.triggerThinkerWakeIfConnected();
+                    }
                 }
 
                 @Override
                 public void onLinkPropertiesChanged(Network network, LinkProperties linkProperties) {
-                    autoConnect.onWifiNetworkAvailable();
-                }
-
-                @Override
-                public void onLost(Network network) {
-                    autoConnect.onWifiNetworkLost();
+                    if (easyConnServer != null && easyConnServer.isRunning()) {
+                        easyConnServer.notifyNetworkChanged();
+                    }
                 }
             };
             connectivityManager.registerNetworkCallback(request, wifiNetworkCallback);
@@ -579,19 +565,15 @@ public class BridgeService extends Service {
             try { connectivityManager.unregisterNetworkCallback(wifiNetworkCallback); } catch (Exception ignored) {}
             wifiNetworkCallback = null;
         }
-        if (wifiLock != null && wifiLock.isHeld()) {
-            wifiLock.release();
-        }
-        if (wakeLock != null && wakeLock.isHeld()) {
-            wakeLock.release();
-        }
-        if (diPlayBridge != null) diPlayBridge.stop();
+        if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         if (carLifeReceiver != null) carLifeReceiver.stop();
         if (virtualDisplayStreamer != null) virtualDisplayStreamer.stop();
         if (phoneMirrorStreamer != null) phoneMirrorStreamer.stop();
-        if (screenStreamer != null) screenStreamer.stop();
-        if (dongleManager != null) dongleManager.stop();
         if (bleScanner != null) bleScanner.stop();
+        if (easyConnProvisioner != null) easyConnProvisioner.stop();
+        if (eryaProvisioner != null) eryaProvisioner.stop();
+        if (eryaClient != null) eryaClient.stop();
         if (jpegClusterClient != null) jpegClusterClient.stop();
         if (easyConnServer != null) easyConnServer.stop();
         if (clusterServer != null) clusterServer.stop();
