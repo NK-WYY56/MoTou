@@ -1,4 +1,4 @@
-# 摩投 (MoTou) v1.1.1
+# 摩投 (MoTou) APP
 
 面向凯越 / 思骑出行（Thinkerride）/ 亿联（EasyConn）摩托车仪表的无线投屏双端开源工具，支持 **Android 端**（无线 CarPlay 中继 + 系统自带车联 CarLife 通道 + **免 Root 手机整屏镜像**）与 **iOS 端**（iPhone 本机无线 CarPlay + **ReplayKit 手机整屏镜像**，最低兼容 iOS 15.0+）。现已区分并完整适配 **凯越 450RR（思骑仪表）与 450RR（亿联仪表）**、450 Rally、800X、625X 及官方仪表 Erya。
 
